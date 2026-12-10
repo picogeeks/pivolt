@@ -731,12 +731,7 @@ func (hr *HardwareReader) GovernorModified() (bool, string, string) {
 	if hr.CurrentGov == "" {
 		return false, hr.InitialGov, hr.CurrentGov
 	}
-	if hr.govTouched && hr.InitialGov != "" && hr.CurrentGov != hr.InitialGov {
-		return true, hr.InitialGov, hr.CurrentGov
-	}
 	if !hr.DemoMode {
-		// Also prompt if the Pi is currently on a non-default governor
-		// (e.g. left in powersave/performance/schedutil from a previous run).
 		def := "schedutil"
 		for _, g := range hr.AvailGovs {
 			if g == "ondemand" {
@@ -744,9 +739,13 @@ func (hr *HardwareReader) GovernorModified() (bool, string, string) {
 				break
 			}
 		}
-		if hr.CurrentGov != def {
-			return true, hr.InitialGov, hr.CurrentGov
+		if hr.CurrentGov == def {
+			return false, hr.InitialGov, hr.CurrentGov
 		}
+		return true, hr.InitialGov, hr.CurrentGov
+	}
+	if hr.govTouched && hr.InitialGov != "" && hr.CurrentGov != hr.InitialGov {
+		return true, hr.InitialGov, hr.CurrentGov
 	}
 	return false, hr.InitialGov, hr.CurrentGov
 }

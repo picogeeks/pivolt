@@ -666,6 +666,18 @@ func TestGovernorSwitcher(t *testing.T) {
 		t.Errorf("did not expect duplicate [O] option when [A] already resets to ondemand, got:\n%s", box)
 	}
 
+	// Dirty startup (performance) recovered to ondemand should not prompt on exit.
+	dirtyPi := &HardwareReader{
+		IsPi5:      true,
+		AvailGovs:  []string{"ondemand", "schedutil", "powersave", "performance"},
+		InitialGov: "performance",
+		CurrentGov: "ondemand",
+		govTouched: true,
+	}
+	if mod, _, _ := dirtyPi.GovernorModified(); mod {
+		t.Error("expected GovernorModified=false when recovered from performance back to ondemand")
+	}
+
 	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}})
 	m = next.(model)
 	if cmd == nil || m.reader.GovExitMode() != "ondemand" {
