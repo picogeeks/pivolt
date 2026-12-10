@@ -473,6 +473,38 @@ func TestClockParsingAndFormatting(t *testing.T) {
 	}
 }
 
+func TestNVMeAndPCIeVisibility(t *testing.T) {
+	if temp, ok := parseHwmonTempMilliC("45200\n"); !ok || temp != 45.2 {
+		t.Errorf("parseHwmonTempMilliC = (%v, %v), want (45.2, true)", temp, ok)
+	}
+	if _, ok := parseHwmonTempMilliC("bad"); ok {
+		t.Error("parseHwmonTempMilliC(bad) should fail")
+	}
+
+	if got := parsePCIeGen("8.0 GT/s PCIe\n"); got != "Gen 3" {
+		t.Errorf("parsePCIeGen(8.0) = %q, want Gen 3", got)
+	}
+	if got := parsePCIeGen("5.0 GT/s PCIe\n"); got != "Gen 2" {
+		t.Errorf("parsePCIeGen(5.0) = %q, want Gen 2", got)
+	}
+	if got := parsePCIeGen("unknown"); got != "" {
+		t.Errorf("parsePCIeGen(unknown) = %q, want empty", got)
+	}
+
+	m := demoModel(160, 40)
+	m.snap.NVMeTemp = 58.4
+	m.snap.NVMeTempOK = true
+	m.snap.PCIeGen = "Gen 3"
+	col := ansi.Strip(strings.Join(m.vitalsColumn(42, themes[0]), "\n"))
+	if !strings.Contains(col, "Gen 3") || !strings.Contains(col, "NVMe 58.4°C") {
+		t.Errorf("vitalsColumn missing NVMe/PCIe info: %q", col)
+	}
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "Gen 3") || !strings.Contains(view, "NVMe") {
+		t.Errorf("View() missing NVMe/PCIe info")
+	}
+}
+
 func TestCalc60sStats(t *testing.T) {
 	m := model{}
 	peak, avg, energy, hist := m.calc60sStats()

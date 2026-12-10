@@ -189,6 +189,9 @@ type Snapshot struct {
 	CPUTempOK    bool
 	PMICTemp     float64
 	PMICTempOK   bool
+	NVMeTemp     float64
+	NVMeTempOK   bool
+	PCIeGen      string
 	ThrottledRaw uint64
 	FanRPM       int
 	FanPWMPct    int
@@ -218,6 +221,8 @@ type HardwareReader struct {
 	FanPWMPath     string
 	FanRPMPath     string
 	CoolingDevPath string
+	NVMeTempPath   string
+	PCIeGen        string
 	FanMode          string
 	ManualPWMPct     int
 	fanTouched       bool
@@ -326,6 +331,48 @@ func readUSBPDMaxCurrent() int {
 	return parseUSBPDMaxCurrent(b)
 }
 
+func parseHwmonTempMilliC(raw string) (float64, bool) {
+	mc, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return 0, false
+	}
+	return mc / 1000.0, true
+}
+
+func parsePCIeGen(raw string) string {
+	s := strings.TrimSpace(raw)
+	switch {
+	case strings.Contains(s, "16.0 GT/s"):
+		return "Gen 4"
+	case strings.Contains(s, "8.0 GT/s"):
+		return "Gen 3"
+	case strings.Contains(s, "5.0 GT/s"):
+		return "Gen 2"
+	case strings.Contains(s, "2.5 GT/s"):
+		return "Gen 1"
+	default:
+		return ""
+	}
+}
+
+func readPCIeGen() string {
+	matches, _ := filepath.Glob("/sys/bus/pci/devices/*/current_link_speed")
+	for _, p := range matches {
+		classBytes, err := os.ReadFile(filepath.Join(filepath.Dir(p), "class"))
+		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(classBytes)), "0x0108") {
+			continue
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		if gen := parsePCIeGen(string(b)); gen != "" {
+			return gen
+		}
+	}
+	return ""
+}
+
 func NewHardwareReader(forceDemo bool) *HardwareReader {
 	isPi5, model := detectPi5()
 	vcPath, _ := exec.LookPath("vcgencmd")
@@ -344,6 +391,7 @@ func NewHardwareReader(forceDemo bool) *HardwareReader {
 
 	if isPi5 {
 		hr.MaxCurrentMA = readUSBPDMaxCurrent()
+		hr.PCIeGen = readPCIeGen()
 		matches, _ := filepath.Glob("/sys/class/hwmon/hwmon*")
 		for _, dir := range matches {
 			nameBytes, err := os.ReadFile(filepath.Join(dir, "name"))
@@ -351,19 +399,20 @@ func NewHardwareReader(forceDemo bool) *HardwareReader {
 				continue
 			}
 			name := strings.TrimSpace(string(nameBytes))
-			if strings.Contains(name, "fan") || strings.Contains(name, "pwm") {
+			if hr.FanPWMPath == "" && hr.FanRPMPath == "" && (strings.Contains(name, "fan") || strings.Contains(name, "pwm")) {
 				pwmFile := filepath.Join(dir, "pwm1")
 				rpmFile := filepath.Join(dir, "fan1_input")
-				hasPWM := false
 				if _, err := os.Stat(pwmFile); err == nil {
 					hr.FanPWMPath = pwmFile
-					hasPWM = true
 				}
 				if _, err := os.Stat(rpmFile); err == nil {
 					hr.FanRPMPath = rpmFile
 				}
-				if hasPWM || hr.FanRPMPath != "" {
-					break
+			}
+			if hr.NVMeTempPath == "" && name == "nvme" {
+				tempFile := filepath.Join(dir, "temp1_input")
+				if _, err := os.Stat(tempFile); err == nil {
+					hr.NVMeTempPath = tempFile
 				}
 			}
 		}
@@ -587,6 +636,14 @@ func (hr *HardwareReader) Read() (Snapshot, error) {
 		v3dFreqHz = parseClockHz(vOut)
 	}
 
+	var nvmeTemp float64
+	var nvmeTempOK bool
+	if hr.NVMeTempPath != "" {
+		if b, err := os.ReadFile(hr.NVMeTempPath); err == nil {
+			nvmeTemp, nvmeTempOK = parseHwmonTempMilliC(string(b))
+		}
+	}
+
 	fanRPM := 0
 	if hr.FanRPMPath != "" {
 		if b, err := os.ReadFile(hr.FanRPMPath); err == nil {
@@ -618,6 +675,9 @@ func (hr *HardwareReader) Read() (Snapshot, error) {
 		CPUTempOK:    cpuTempOK,
 		PMICTemp:     pmicTemp,
 		PMICTempOK:   pmicTempOK,
+		NVMeTemp:     nvmeTemp,
+		NVMeTempOK:   nvmeTempOK,
+		PCIeGen:      hr.PCIeGen,
 		ThrottledRaw: throttled,
 		FanRPM:       fanRPM,
 		FanPWMPct:    fanPWMPct,
@@ -701,6 +761,9 @@ func (hr *HardwareReader) readSimulated(fanMode string, manualPWM int) Snapshot 
 		CPUTempOK:    true,
 		PMICTemp:     40.0 + 15.0*load,
 		PMICTempOK:   true,
+		NVMeTemp:     41.0 + 18.0*load,
+		NVMeTempOK:   true,
+		PCIeGen:      "Gen 3",
 		ThrottledRaw: 0,
 		FanRPM:       fanRPM,
 		FanPWMPct:    fanPWM,
@@ -1694,6 +1757,21 @@ func (m model) vitalsColumn(w int, th Theme) []string {
 		return lipgloss.NewStyle().Foreground(c).Bold(true).Render(truncateWidth(s, valW))
 	}
 
+	muted := func(s string) string { return lipgloss.NewStyle().Foreground(th.Muted).Render(s) }
+
+	boardLine := val(snap.BoardModel, th.Text)
+	if snap.PCIeGen != "" {
+		pcieTag := " (PCIe " + snap.PCIeGen + ")"
+		if valW < 34 {
+			pcieTag = " (" + snap.PCIeGen + ")"
+		}
+		tagW := ansi.StringWidth(pcieTag)
+		if valW > tagW+4 {
+			boardLine = lipgloss.NewStyle().Foreground(th.Text).Bold(true).Render(truncateWidth(snap.BoardModel, valW-tagW)) +
+				muted(pcieTag)
+		}
+	}
+
 	cpuText, cpuColor := "N/A", th.Muted
 	if snap.CPUTempOK {
 		cpuText = fmt.Sprintf("%.1f°C", snap.CPUTemp)
@@ -1704,17 +1782,40 @@ func (m model) vitalsColumn(w int, th Theme) []string {
 		pmicText = fmt.Sprintf("%.1f°C", snap.PMICTemp)
 		pmicColor = th.Cyan
 	}
-	cpuPrefix := "CPU "
-	if valW < 24 {
-		cpuPrefix = ""
+	var tempsLine string
+	if snap.NVMeTempOK && valW < 34 {
+		cpuShort := "N/A"
+		if snap.CPUTempOK {
+			cpuShort = fmt.Sprintf("%.0f°", snap.CPUTemp)
+		}
+		pmicShort := "N/A"
+		if snap.PMICTempOK {
+			pmicShort = fmt.Sprintf("%.0f°", snap.PMICTemp)
+		}
+		nvmeColor := nvmeTempColor(snap.NVMeTemp, th)
+		tempsLine = truncateWidth(
+			lipgloss.NewStyle().Foreground(cpuColor).Bold(true).Render(cpuShort)+
+				muted("/")+
+				lipgloss.NewStyle().Foreground(pmicColor).Bold(true).Render(pmicShort)+
+				muted(" • NVMe ")+
+				lipgloss.NewStyle().Foreground(nvmeColor).Bold(true).Render(fmt.Sprintf("%.0f°C", snap.NVMeTemp)),
+			valW,
+		)
+	} else {
+		cpuPrefix := "CPU "
+		if valW < 24 || (snap.NVMeTempOK && valW < 38) {
+			cpuPrefix = ""
+		}
+		tempsLine = muted(cpuPrefix) +
+			lipgloss.NewStyle().Foreground(cpuColor).Bold(true).Render(cpuText) +
+			muted(" • PMIC ") +
+			lipgloss.NewStyle().Foreground(pmicColor).Bold(true).Render(pmicText)
+		if snap.NVMeTempOK {
+			nvmeColor := nvmeTempColor(snap.NVMeTemp, th)
+			tempsLine += muted(" • NVMe ") + lipgloss.NewStyle().Foreground(nvmeColor).Bold(true).Render(fmt.Sprintf("%.1f°C", snap.NVMeTemp))
+		}
+		tempsLine = truncateWidth(tempsLine, valW)
 	}
-	tempsLine := truncateWidth(
-		lipgloss.NewStyle().Foreground(th.Muted).Render(cpuPrefix)+
-			lipgloss.NewStyle().Foreground(cpuColor).Bold(true).Render(cpuText)+
-			lipgloss.NewStyle().Foreground(th.Muted).Render(" • PMIC ")+
-			lipgloss.NewStyle().Foreground(pmicColor).Bold(true).Render(pmicText),
-		valW,
-	)
 
 	armText, armColor := "N/A", th.Muted
 	if armFreq := formatFreqHz(snap.ARMFreqHz); armFreq != "" {
@@ -1730,7 +1831,6 @@ func (m model) vitalsColumn(w int, th Theme) []string {
 			v3dText = strings.TrimSuffix(v3dText, "Hz")
 		}
 	}
-	muted := func(s string) string { return lipgloss.NewStyle().Foreground(th.Muted).Render(s) }
 	armSuffix, v3dSuffix := "", ""
 	if valW >= 36 {
 		if armText != "N/A" {
@@ -1750,7 +1850,7 @@ func (m model) vitalsColumn(w int, th Theme) []string {
 	)
 
 	lines := []string{
-		lbl.Render("BOARD") + val(snap.BoardModel, th.Text),
+		lbl.Render("BOARD") + boardLine,
 		lbl.Render("TEMP") + tempsLine,
 		lbl.Render("FREQ") + clocksLine,
 		lbl.Render("5V IN") + truncateWidth(renderExt5V("", snap.Ext5V, snap.MaxCurrentMA, th), valW),
@@ -1863,6 +1963,16 @@ func cpuTempColor(temp float64, th Theme) lipgloss.Color {
 	return th.Green
 }
 
+func nvmeTempColor(temp float64, th Theme) lipgloss.Color {
+	if temp >= 70 {
+		return th.Red
+	}
+	if temp >= 55 {
+		return th.Yellow
+	}
+	return th.Green
+}
+
 func ext5VColor(volts float64, th Theme) lipgloss.Color {
 	if volts < 4.80 {
 		return th.Red
@@ -1938,8 +2048,15 @@ func (m model) vitalsInline(w int, th Theme) string {
 	items = append(items,
 		styledItem{text: renderExt5V("5V ", snap.Ext5V, snap.MaxCurrentMA, th), preStyled: true},
 		styledItem{text: pmicText, style: style(pmicColor)},
-		styledItem{text: renderHealth(snap.ThrottledRaw, th), preStyled: true},
 	)
+	if snap.NVMeTempOK {
+		nvmeStr := fmt.Sprintf("NVMe %.1f°C", snap.NVMeTemp)
+		if snap.PCIeGen != "" {
+			nvmeStr += " (" + snap.PCIeGen + ")"
+		}
+		items = append(items, styledItem{text: nvmeStr, style: style(nvmeTempColor(snap.NVMeTemp, th))})
+	}
+	items = append(items, styledItem{text: renderHealth(snap.ThrottledRaw, th), preStyled: true})
 	return joinItemsFit(items, "  ", w)
 }
 
