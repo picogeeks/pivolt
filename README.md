@@ -14,13 +14,13 @@ Real-time **Raspberry Pi 5** power telemetry and PWM active-cooler fan control i
 
 ```bash
 # Run locally with simulated telemetry
-go run main.go --demo
+go run pivolt.go --demo
 
 # Run with a custom polling interval (minimum 100ms)
-go run main.go --demo --interval 250ms
+go run pivolt.go --demo --interval 250ms
 
 # Cross-compile a standalone ARM64 binary for Raspberry Pi 5
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o pivolt main.go
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o pivolt pivolt.go
 
 # Run on Raspberry Pi 5 (sudo required for manual PWM writes to sysfs)
 sudo ./pivolt

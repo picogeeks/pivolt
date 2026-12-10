@@ -5,7 +5,7 @@
 
 - **Brand / Attribution:** `PiVOLT v0.1.0` • `picogeeks.com`
 - **Core Stack:** Go (standard library) + Charmbracelet `bubbletea` & `lipgloss`
-- **Entrypoint:** `main.go` (single-file architecture by design for zero-friction cross-compilation and deployment)
+- **Entrypoint:** `pivolt.go` (single-file architecture by design for zero-friction cross-compilation and deployment)
 - **Target Hardware:** Raspberry Pi 5 (`bcm2712` / `raspberrypi,500`) running Raspberry Pi OS, Armbian, or DietPi, with automatic fallback/CLI override (`--demo`) for macOS/Linux development workstations.
 
 ---
@@ -19,13 +19,13 @@ go get [github.com/charmbracelet/bubbletea](https://github.com/charmbracelet/bub
 go mod tidy
 
 # Run locally on non-Pi hardware (macOS/Linux dev) using simulated Pi 5 telemetry
-go run main.go --demo
+go run pivolt.go --demo
 
 # Run with custom polling interval
-go run main.go --demo --interval 250ms
+go run pivolt.go --demo --interval 250ms
 
 # Build standalone ARM64 binary for Raspberry Pi 5
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o pivolt main.go
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o pivolt pivolt.go
 
 # Run on Raspberry Pi 5 (sudo required only if writing to /sys/class/hwmon/hwmon*/pwm1)
 sudo ./pivolt

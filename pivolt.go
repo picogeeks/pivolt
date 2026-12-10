@@ -187,6 +187,8 @@ type Snapshot struct {
 	FanRPM       int
 	FanPWMPct    int
 	FanMode      string
+	HasFanPWM    bool
+	HasFanRPM    bool
 	CurveSteps   []CurveStep
 }
 
@@ -381,8 +383,11 @@ func (hr *HardwareReader) SetFan(mode string, pwmPct int) error {
 		hr.fanTouched = true
 	}
 
-	if hr.DemoMode || hr.FanPWMPath == "" {
+	if hr.DemoMode {
 		return nil
+	}
+	if hr.FanPWMPath == "" {
+		return fmt.Errorf("no PWM fan detected")
 	}
 
 	enablePath := filepath.Join(filepath.Dir(hr.FanPWMPath), "pwm1_enable")
@@ -506,6 +511,8 @@ func (hr *HardwareReader) Read() (Snapshot, error) {
 		FanRPM:       fanRPM,
 		FanPWMPct:    fanPWMPct,
 		FanMode:      fanMode,
+		HasFanPWM:    hr.FanPWMPath != "",
+		HasFanRPM:    hr.FanRPMPath != "",
 		CurveSteps:   hr.CurveSteps,
 	}, nil
 }
@@ -584,6 +591,8 @@ func (hr *HardwareReader) readSimulated(fanMode string, manualPWM int) Snapshot 
 		FanRPM:       fanRPM,
 		FanPWMPct:    fanPWM,
 		FanMode:      fanMode,
+		HasFanPWM:    true,
+		HasFanRPM:    true,
 		CurveSteps:   hr.CurveSteps,
 	}
 }
@@ -619,6 +628,7 @@ type model struct {
 	sessionStart   time.Time
 	sortByWatts    bool
 	paused         bool
+	showDemoNotice bool
 	themeIdx       int
 	themeToastExp  time.Time
 	tickCount      int
@@ -705,7 +715,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case fanSetMsg:
 		if msg.err != nil {
-			m.fanErr = "Fan write denied (run with sudo)"
+			if strings.Contains(msg.err.Error(), "no PWM fan") {
+				m.fanErr = "No PWM Fan detected"
+			} else {
+				m.fanErr = "Fan write denied (run with sudo)"
+			}
 		} else {
 			m.fanErr = ""
 			m.snap.FanMode = msg.mode
@@ -716,7 +730,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
-		switch strings.ToLower(msg.String()) {
+		key := strings.ToLower(msg.String())
+		if m.showDemoNotice {
+			switch key {
+			case "q", "ctrl+c":
+				return m, tea.Quit
+			case "enter", " ", "esc":
+				m.showDemoNotice = false
+			}
+			return m, nil
+		}
+		switch key {
 		case "q", "ctrl+c":
 			return m, tea.Quit
 		case "p":
@@ -734,6 +758,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.samples60s = nil
 			m.sessionStart = time.Now()
 		case "m":
+			if m.reader != nil && !m.reader.DemoMode && m.reader.FanPWMPath == "" {
+				m.fanErr = "No PWM Fan detected"
+				return m, nil
+			}
 			fanMode, manualPWM := m.reader.FanState()
 			nextMode := "MANUAL"
 			if fanMode == "MANUAL" {
@@ -742,6 +770,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.fanErr = ""
 			return m, setFanCmd(m.reader, nextMode, manualPWM)
 		case "+", "=":
+			if m.reader != nil && !m.reader.DemoMode && m.reader.FanPWMPath == "" {
+				m.fanErr = "No PWM Fan detected"
+				return m, nil
+			}
 			fanMode, manualPWM := m.reader.FanState()
 			if fanMode != "MANUAL" {
 				m.fanErr = "Switch to MANUAL [M] to adjust PWM"
@@ -749,6 +781,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, setFanCmd(m.reader, "MANUAL", manualPWM+5)
 		case "-", "_":
+			if m.reader != nil && !m.reader.DemoMode && m.reader.FanPWMPath == "" {
+				m.fanErr = "No PWM Fan detected"
+				return m, nil
+			}
 			fanMode, manualPWM := m.reader.FanState()
 			if fanMode != "MANUAL" {
 				m.fanErr = "Switch to MANUAL [M] to adjust PWM"
@@ -803,6 +839,9 @@ func (m model) View() string {
 
 	if W < minDashboardW || H < minDashboardH {
 		return renderSizeNotice(W, H, minDashboardW, minDashboardH, th)
+	}
+	if m.showDemoNotice {
+		return renderUnsupportedNotice(W, H, th)
 	}
 	if m.err != nil {
 		return renderNotice(W, H,
@@ -1116,6 +1155,36 @@ func renderNotice(W, H int, msg string, fg lipgloss.Color) string {
 		Width(W).
 		Render(msg)
 	return lipgloss.Place(W, H, lipgloss.Center, lipgloss.Center, body)
+}
+
+func renderUnsupportedNotice(W, H int, th Theme) string {
+	boxW := 68
+	if W-4 < boxW {
+		boxW = W - 4
+	}
+	if boxW < 30 {
+		boxW = W
+	}
+
+	title := lipgloss.NewStyle().Foreground(th.Yellow).Bold(true).
+		Render("⚠ Unsupported Device — Demo Mode")
+	body := lipgloss.NewStyle().Foreground(th.Text).Render(
+		"This hardware is not supported for live PiVOLT telemetry.\n\n" +
+			"Supported devices: Raspberry Pi 5, Pi 500, and Compute Module 5\n" +
+			"(BCM2712 SoC with PMIC ADC).\n\n" +
+			"You are currently looking at simulated Demo Mode telemetry.")
+	prompt := lipgloss.NewStyle().Foreground(th.Cyan).Bold(true).
+		Render("Press [Enter] or [Space] to continue, or [Q] to quit.")
+
+	content := title + "\n\n" + body + "\n\n" + prompt
+	dialog := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(th.Yellow).
+		Padding(1, 2).
+		Width(boxW).
+		Render(content)
+
+	return fitBlock(lipgloss.Place(W, H, lipgloss.Center, lipgloss.Center, dialog), W, H)
 }
 
 // renderSizeNotice mirrors btop's "Terminal size too small" screen: a plain
@@ -1655,6 +1724,29 @@ func (m model) fanContent(w, h int, th Theme) string {
 	}
 	snap := m.snap
 
+	if !snap.HasFanPWM {
+		pill := lipgloss.NewStyle().Background(th.Yellow).Foreground(th.Bg).Bold(true).Padding(0, 1).Render("NO FAN")
+		msg := lipgloss.NewStyle().Foreground(th.Yellow).Bold(true).Render("No PWM Fan detected")
+		lines := make([]string, 0, h)
+		if h >= 3 {
+			lines = append(lines, lipgloss.NewStyle().Foreground(th.Cyan).Bold(true).Render("❄️  FAN CONTROL ")+
+				lipgloss.NewStyle().Foreground(th.Muted).Render("(PWM)"))
+		}
+		if h >= 4 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, pill+"  "+msg)
+		curveRoom := h - len(lines)
+		curve := m.curveLines(w, curveRoom, th)
+		if len(curve) > 0 {
+			if curveRoom > len(curve) {
+				lines = append(lines, "")
+			}
+			lines = append(lines, curve...)
+		}
+		return strings.Join(lines, "\n")
+	}
+
 	modePill := lipgloss.NewStyle().Background(th.Green).Foreground(th.Bg).Bold(true).Padding(0, 1).Render("AUTO")
 	if snap.FanMode == "MANUAL" {
 		modePill = lipgloss.NewStyle().Background(th.Peach).Foreground(th.Bg).Bold(true).Padding(0, 1).Render("MANUAL")
@@ -1767,6 +1859,29 @@ func (m model) powerContent(w, h int, th Theme) string {
 		return ""
 	}
 	snap := m.snap
+
+	if !snap.HasFanPWM {
+		pill := lipgloss.NewStyle().Background(th.Yellow).Foreground(th.Bg).Bold(true).Padding(0, 1).Render("NO FAN")
+		msg := lipgloss.NewStyle().Foreground(th.Yellow).Bold(true).Render("No PWM Fan detected")
+		lines := make([]string, 0, h)
+		if h >= 3 {
+			lines = append(lines, lipgloss.NewStyle().Foreground(th.Cyan).Bold(true).Render("❄️  FAN CONTROL ")+
+				lipgloss.NewStyle().Foreground(th.Muted).Render("(PWM)"))
+		}
+		if h >= 4 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, pill+"  "+msg)
+		curveRoom := h - len(lines)
+		curve := m.curveLines(w, curveRoom, th)
+		if len(curve) > 0 {
+			if curveRoom > len(curve) {
+				lines = append(lines, "")
+			}
+			lines = append(lines, curve...)
+		}
+		return strings.Join(lines, "\n")
+	}
 	watts := snap.TotalWatts()
 	powerColor := powerColorFor(watts, th)
 
@@ -2327,10 +2442,11 @@ func main() {
 
 	p := tea.NewProgram(
 		model{
-			reader:       reader,
-			interval:     refresh,
-			sessionStart: time.Now(),
-			sortByWatts:  true,
+			reader:         reader,
+			interval:       refresh,
+			sessionStart:   time.Now(),
+			sortByWatts:    true,
+			showDemoNotice: !reader.IsPi5,
 		},
 		tea.WithAltScreen(),
 	)

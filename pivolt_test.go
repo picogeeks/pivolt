@@ -459,3 +459,64 @@ func TestVitalColorHelpers(t *testing.T) {
 		t.Error("unexpected ext5VColor thresholds")
 	}
 }
+
+func TestNoPWMFanDetected(t *testing.T) {
+	m := demoModel(120, 40)
+	m.reader.DemoMode = false
+	m.reader.FanPWMPath = ""
+	m.snap.HasFanPWM = false
+
+	plain := ansi.Strip(m.fanContent(50, 6, themes[0]))
+	if !strings.Contains(plain, "No PWM Fan detected") {
+		t.Errorf("expected 'No PWM Fan detected' in fan panel, got %q", plain)
+	}
+
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	m = next.(model)
+	if cmd != nil {
+		t.Error("did not expect setFanCmd when no PWM fan is present")
+	}
+	if m.fanErr != "No PWM Fan detected" {
+		t.Errorf("fanErr = %q, want 'No PWM Fan detected'", m.fanErr)
+	}
+}
+
+func TestUnsupportedDeviceStartupDialog(t *testing.T) {
+	m := demoModel(100, 30)
+	m.showDemoNotice = true
+
+	out := m.View()
+	lines := strings.Split(out, "\n")
+	if len(lines) != 30 {
+		t.Fatalf("dialog height = %d, want 30", len(lines))
+	}
+	for i, line := range lines {
+		if w := ansi.StringWidth(line); w != 100 {
+			t.Fatalf("dialog line %d width = %d, want 100", i+1, w)
+		}
+	}
+	plain := ansi.Strip(out)
+	for _, want := range []string{
+		"Unsupported Device",
+		"Raspberry Pi 5, Pi 500, and Compute Module 5",
+		"Demo Mode",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("dialog missing %q:\n%s", want, plain)
+		}
+	}
+
+	// Non-dismiss key should keep dialog open
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	m = next.(model)
+	if !m.showDemoNotice {
+		t.Error("expected dialog to stay open on 'p'")
+	}
+
+	// Enter dismisses the dialog
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(model)
+	if m.showDemoNotice {
+		t.Error("expected Enter to dismiss the dialog")
+	}
+}

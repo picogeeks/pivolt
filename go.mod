@@ -1,4 +1,4 @@
-module pi5-monitor
+module pivolt
 
 go 1.26.8
 

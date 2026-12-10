@@ -54,3 +54,6 @@ Thumbs.db
 *.swo
 *~
 
+
+# Go binary
+pivolt
