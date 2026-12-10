@@ -189,6 +189,7 @@ type Snapshot struct {
 	MaxCurrentMA int
 	ARMFreqHz    uint64
 	V3DFreqHz    uint64
+	CPUGovernor  string
 	CPUTemp      float64
 	CPUTempOK    bool
 	PMICTemp     float64
@@ -227,7 +228,14 @@ type HardwareReader struct {
 	CoolingDevPath string
 	NVMeTempPath   string
 	PCIeGen        string
-	FanMode          string
+	GovPath        string
+	AvailGovs      []string
+	InitialGov     string
+	CurrentGov     string
+	govTouched     bool
+	govExitMode    string
+	DemoGov        string
+	FanMode        string
 	ManualPWMPct     int
 	fanTouched       bool
 	keepManualOnExit bool
@@ -387,6 +395,9 @@ func NewHardwareReader(forceDemo bool) *HardwareReader {
 		BoardModel:   model,
 		DemoMode:     demo,
 		VcgencmdPath: vcPath,
+		InitialGov:   "schedutil",
+		CurrentGov:   "schedutil",
+		DemoGov:      "schedutil",
 		FanMode:      "AUTO",
 		ManualPWMPct: 45,
 		CurveSteps:   readPi5ThermalCurve(),
@@ -396,6 +407,21 @@ func NewHardwareReader(forceDemo bool) *HardwareReader {
 	if isPi5 {
 		hr.MaxCurrentMA = readUSBPDMaxCurrent()
 		hr.PCIeGen = readPCIeGen()
+		govPath := "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
+		availPath := "/sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors"
+		if _, err := os.Stat(govPath); err == nil {
+			if ab, err := os.ReadFile(availPath); err == nil {
+				if govs := parseAvailableGovernors(string(ab)); len(govs) > 0 {
+					hr.GovPath = govPath
+					hr.AvailGovs = govs
+					if gb, err := os.ReadFile(govPath); err == nil {
+						initGov := strings.TrimSpace(string(gb))
+						hr.InitialGov = initGov
+						hr.CurrentGov = initGov
+					}
+				}
+			}
+		}
 		matches, _ := filepath.Glob("/sys/class/hwmon/hwmon*")
 		for _, dir := range matches {
 			nameBytes, err := os.ReadFile(filepath.Join(dir, "name"))
@@ -520,9 +546,6 @@ func (hr *HardwareReader) SetFan(mode string, pwmPct int) error {
 	enablePath := filepath.Join(filepath.Dir(hr.FanPWMPath), "pwm1_enable")
 
 	if mode == "AUTO" {
-		_ = os.WriteFile(enablePath, []byte("1\n"), 0644)
-		_ = os.WriteFile(hr.FanPWMPath, []byte("0\n"), 0644)
-
 		if err := os.WriteFile(enablePath, []byte("2\n"), 0644); err != nil {
 			return err
 		}
@@ -530,6 +553,11 @@ func (hr *HardwareReader) SetFan(mode string, pwmPct int) error {
 		if hr.CoolingDevPath != "" {
 			curStatePath := filepath.Join(hr.CoolingDevPath, "cur_state")
 			if b, err := os.ReadFile(curStatePath); err == nil {
+				// Toggle cur_state through 0 so the pwm-fan driver re-applies
+				// the thermal zone's current PWM duty instead of ignoring a no-op write.
+				if strings.TrimSpace(string(b)) != "0" {
+					_ = os.WriteFile(curStatePath, []byte("0\n"), 0644)
+				}
 				_ = os.WriteFile(curStatePath, b, 0644)
 			}
 		}
@@ -610,6 +638,183 @@ func readARMFreqHz() uint64 {
 	return parseCPUFreqKHz(string(b))
 }
 
+var preferredGovernors = []string{"ondemand", "schedutil", "powersave", "performance"}
+
+func parseAvailableGovernors(raw string) []string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return nil
+	}
+	avail := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		avail[f] = true
+	}
+	var out []string
+	for _, g := range preferredGovernors {
+		if avail[g] {
+			out = append(out, g)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	return fields
+}
+
+func nextGovernor(current string, avail []string) string {
+	if len(avail) == 0 {
+		return ""
+	}
+	for i, g := range avail {
+		if g == current {
+			return avail[(i+1)%len(avail)]
+		}
+	}
+	return avail[0]
+}
+
+func (hr *HardwareReader) CycleGovernor(current string) (string, error) {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+
+	if hr.DemoMode {
+		next := nextGovernor(hr.DemoGov, preferredGovernors)
+		hr.DemoGov = next
+		hr.CurrentGov = next
+		hr.govTouched = true
+		return next, nil
+	}
+	if hr.GovPath == "" || len(hr.AvailGovs) == 0 {
+		return "", fmt.Errorf("CPU governor control unavailable")
+	}
+	next := nextGovernor(current, hr.AvailGovs)
+	if next == "" {
+		return "", fmt.Errorf("no available CPU governors")
+	}
+	if err := os.WriteFile(hr.GovPath, []byte(next), 0644); err != nil {
+		return "", err
+	}
+	hr.CurrentGov = next
+	hr.govTouched = true
+	return next, nil
+}
+
+func (hr *HardwareReader) DefaultGovernor() string {
+	if hr.DemoMode {
+		if hr.InitialGov != "" {
+			return hr.InitialGov
+		}
+		return "schedutil"
+	}
+	if hr.HasGovernor("ondemand") {
+		return "ondemand"
+	}
+	if hr.HasGovernor("schedutil") {
+		return "schedutil"
+	}
+	return hr.InitialGov
+}
+
+func (hr *HardwareReader) GovernorModified() (bool, string, string) {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+	if hr.CurrentGov == "" {
+		return false, hr.InitialGov, hr.CurrentGov
+	}
+	if hr.govTouched && hr.InitialGov != "" && hr.CurrentGov != hr.InitialGov {
+		return true, hr.InitialGov, hr.CurrentGov
+	}
+	if !hr.DemoMode {
+		// Also prompt if the Pi is currently on a non-default governor
+		// (e.g. left in powersave/performance/schedutil from a previous run).
+		def := "schedutil"
+		for _, g := range hr.AvailGovs {
+			if g == "ondemand" {
+				def = "ondemand"
+				break
+			}
+		}
+		if hr.CurrentGov != def {
+			return true, hr.InitialGov, hr.CurrentGov
+		}
+	}
+	return false, hr.InitialGov, hr.CurrentGov
+}
+
+func (hr *HardwareReader) SetKeepGovOnExit(keep bool) {
+	hr.mu.Lock()
+	if keep {
+		hr.govExitMode = "keep"
+	} else {
+		hr.govExitMode = "restore"
+	}
+	hr.mu.Unlock()
+}
+
+func (hr *HardwareReader) KeepGovOnExit() bool {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+	return hr.govExitMode == "keep"
+}
+
+func (hr *HardwareReader) SetGovExitMode(mode string) {
+	hr.mu.Lock()
+	hr.govExitMode = mode
+	hr.mu.Unlock()
+}
+
+func (hr *HardwareReader) GovExitMode() string {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+	if hr.govExitMode == "" {
+		return "restore"
+	}
+	return hr.govExitMode
+}
+
+func (hr *HardwareReader) HasGovernor(name string) bool {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+	list := hr.AvailGovs
+	if hr.DemoMode {
+		list = preferredGovernors
+	}
+	for _, g := range list {
+		if g == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (hr *HardwareReader) SetGovernor(name string) error {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+	if name == "" {
+		return nil
+	}
+	if hr.DemoMode {
+		hr.DemoGov = name
+		hr.CurrentGov = name
+		return nil
+	}
+	if hr.GovPath == "" {
+		return nil
+	}
+	if err := os.WriteFile(hr.GovPath, []byte(name), 0644); err != nil {
+		return err
+	}
+	hr.CurrentGov = name
+	return nil
+}
+
+func (hr *HardwareReader) RestoreGovernor() error {
+	hr.mu.Lock()
+	initGov := hr.InitialGov
+	hr.mu.Unlock()
+	return hr.SetGovernor(initGov)
+}
+
 func (hr *HardwareReader) Read() (Snapshot, error) {
 	fanMode, manualPWM := hr.FanState()
 
@@ -635,6 +840,15 @@ func (hr *HardwareReader) Read() (Snapshot, error) {
 	}
 
 	armFreqHz := readARMFreqHz()
+	var cpuGov string
+	if hr.GovPath != "" {
+		if gb, err := os.ReadFile(hr.GovPath); err == nil {
+			cpuGov = strings.TrimSpace(string(gb))
+			hr.mu.Lock()
+			hr.CurrentGov = cpuGov
+			hr.mu.Unlock()
+		}
+	}
 	var v3dFreqHz uint64
 	if vOut, err := hr.runVcgencmd("measure_clock", "v3d"); err == nil {
 		v3dFreqHz = parseClockHz(vOut)
@@ -675,6 +889,7 @@ func (hr *HardwareReader) Read() (Snapshot, error) {
 		MaxCurrentMA: hr.MaxCurrentMA,
 		ARMFreqHz:    armFreqHz,
 		V3DFreqHz:    v3dFreqHz,
+		CPUGovernor:  cpuGov,
 		CPUTemp:      cpuTemp,
 		CPUTempOK:    cpuTempOK,
 		PMICTemp:     pmicTemp,
@@ -709,6 +924,22 @@ func (hr *HardwareReader) readSimulated(fanMode string, manualPWM int) Snapshot 
 	t := time.Since(hr.StartTime).Seconds()
 	load := 0.34 + 0.32*math.Sin(t*0.4) + 0.16*math.Sin(t*1.6) + (rand.Float64()-0.5)*0.06
 	load = math.Max(0.05, math.Min(1.0, load))
+
+	hr.mu.Lock()
+	demoGov := hr.DemoGov
+	hr.mu.Unlock()
+	if demoGov == "" {
+		demoGov = "schedutil"
+	}
+	simARMFreq := uint64((1.5 + 0.9*load) * 1e9)
+	switch demoGov {
+	case "powersave":
+		simARMFreq = 1_500_000_000
+		load *= 0.65
+	case "performance":
+		simARMFreq = 2_400_000_000
+		load = math.Min(1.0, load*1.15+0.15)
+	}
 
 	cpuTemp := 43.0 + 27.0*load
 	fanPWM := manualPWM
@@ -759,8 +990,9 @@ func (hr *HardwareReader) readSimulated(fanMode string, manualPWM int) Snapshot 
 		Rails:        rails,
 		Ext5V:        5.12 - 0.14*load + (rand.Float64()-0.5)*0.01,
 		MaxCurrentMA: 5000,
-		ARMFreqHz:    uint64((1.5 + 0.9*load) * 1e9),
+		ARMFreqHz:    simARMFreq,
 		V3DFreqHz:    uint64((500 + 410*load) * 1e6),
+		CPUGovernor:  demoGov,
 		CPUTemp:      cpuTemp,
 		CPUTempOK:    true,
 		PMICTemp:     40.0 + 15.0*load,
@@ -790,6 +1022,11 @@ type fanSetMsg struct {
 	mode   string
 	pwmPct int
 	err    error
+}
+
+type govSetMsg struct {
+	gov string
+	err error
 }
 
 type stressRunner struct {
@@ -884,8 +1121,10 @@ type model struct {
 	showDemoNotice  bool
 	showQuitConfirm bool
 	themeIdx        int
-	themeToastExp  time.Time
-	tickCount      int
+	themeToastExp   time.Time
+	govToastExp     time.Time
+	govErr          string
+	tickCount       int
 	width          int
 	height         int
 }
@@ -907,6 +1146,13 @@ func setFanCmd(r *HardwareReader, mode string, pwmPct int) tea.Cmd {
 	return func() tea.Msg {
 		err := r.SetFan(mode, pwmPct)
 		return fanSetMsg{mode: mode, pwmPct: pwmPct, err: err}
+	}
+}
+
+func cycleGovCmd(r *HardwareReader, current string) tea.Cmd {
+	return func() tea.Msg {
+		gov, err := r.CycleGovernor(current)
+		return govSetMsg{gov: gov, err: err}
 	}
 }
 
@@ -986,6 +1232,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case govSetMsg:
+		if msg.err != nil {
+			m.govErr = "Gov write denied (sudo)"
+		} else {
+			m.govErr = ""
+			m.snap.CPUGovernor = msg.gov
+		}
+		m.govToastExp = time.Now().Add(2500 * time.Millisecond)
+		return m, nil
+
 	case tea.KeyMsg:
 		key := strings.ToLower(msg.String())
 		if m.showQuitConfirm {
@@ -994,12 +1250,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.stress.Stop()
 				if m.reader != nil {
 					m.reader.SetKeepManualOnExit(false)
+					m.reader.SetGovExitMode("restore")
 				}
 				return m, tea.Quit
-			case "m":
+			case "o":
+				if m.reader != nil && m.reader.HasGovernor("ondemand") {
+					m.stress.Stop()
+					m.reader.SetKeepManualOnExit(false)
+					m.reader.SetGovExitMode("ondemand")
+					return m, tea.Quit
+				}
+			case "m", "k":
 				m.stress.Stop()
 				if m.reader != nil {
 					m.reader.SetKeepManualOnExit(true)
+					m.reader.SetGovExitMode("keep")
 				}
 				return m, tea.Quit
 			case "esc", "c":
@@ -1008,6 +1273,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.stress.Stop()
 				if m.reader != nil {
 					m.reader.SetKeepManualOnExit(false)
+					m.reader.SetGovExitMode("restore")
 				}
 				return m, tea.Quit
 			}
@@ -1026,7 +1292,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch key {
 		case "q":
 			if m.reader != nil {
-				if fanMode, _ := m.reader.FanState(); fanMode == "MANUAL" {
+				fanMode, _ := m.reader.FanState()
+				govMod, _, _ := m.reader.GovernorModified()
+				if fanMode == "MANUAL" || govMod {
 					m.showQuitConfirm = true
 					return m, nil
 				}
@@ -1037,11 +1305,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.stress.Stop()
 			if m.reader != nil {
 				m.reader.SetKeepManualOnExit(false)
+				m.reader.SetKeepGovOnExit(false)
 			}
 			return m, tea.Quit
 		case "b":
 			if m.stress != nil {
 				m.stress.Toggle()
+			}
+		case "g":
+			if m.reader != nil {
+				return m, cycleGovCmd(m.reader, m.snap.CPUGovernor)
 			}
 		case "p":
 			m.paused = !m.paused
@@ -1165,8 +1438,13 @@ func (m model) View() string {
 		return overlayCentered(base, renderUnsupportedBox(W, th), W, H)
 	}
 	if m.showQuitConfirm {
-		_, manualPWM := m.reader.FanState()
-		return overlayCentered(base, renderQuitConfirmBox(W, manualPWM, th), W, H)
+		fanMode, manualPWM := m.reader.FanState()
+		govMod, initGov, curGov := m.reader.GovernorModified()
+		if curGov == "" {
+			curGov = m.snap.CPUGovernor
+		}
+		hasOndemand := m.reader.HasGovernor("ondemand")
+		return overlayCentered(base, renderQuitConfirmBox(W, fanMode == "MANUAL", manualPWM, govMod, initGov, curGov, hasOndemand, th), W, H)
 	}
 	return base
 }
@@ -1242,7 +1520,7 @@ func (m model) viewWide(W, H int, th Theme) string {
 	fan := panel(m.fanContent(rightW-4, top-2, th), rightW, top, border(th.Cyan))
 	power := panel(m.powerContent(leftW-4, bottom-2, th), leftW, bottom, border(th.Accent))
 	rails := panel(m.renderRailsContent(rightW-4, bottom-2, th), rightW, bottom, border(th.Primary))
-	footer := renderFooter(usableW, m.sortByWatts, m.showRailVA, th)
+	footer := renderFooter(usableW, m.sortByWatts, m.showRailVA, m.snap.CPUGovernor, th)
 
 	topRow := lipgloss.JoinHorizontal(lipgloss.Top, header, " ", fan)
 	bottomRow := lipgloss.JoinHorizontal(lipgloss.Top, power, " ", rails)
@@ -1305,7 +1583,7 @@ func (m model) viewStacked(W, H int, th Theme) string {
 	rails := panel(stripTitleGap(m.renderRailsContent(W-4, heights[3]-1, th)), W, heights[3], border(th.Primary))
 
 	// Keep the keybind row aligned with the panel content (border + padding).
-	footer := "  " + renderFooter(W-2, m.sortByWatts, m.showRailVA, th)
+	footer := "  " + renderFooter(W-2, m.sortByWatts, m.showRailVA, m.snap.CPUGovernor, th)
 
 	blocks := []string{header, fan, power, rails}
 	if gap > 0 {
@@ -1550,8 +1828,8 @@ func renderUnsupportedBox(W int, th Theme) string {
 		Render(content)
 }
 
-func renderQuitConfirmBox(W, manualPWM int, th Theme) string {
-	boxW := 68
+func renderQuitConfirmBox(W int, fanManual bool, manualPWM int, govMod bool, initGov, curGov string, hasOndemand bool, th Theme) string {
+	boxW := 70
 	if W-4 < boxW {
 		boxW = W - 4
 	}
@@ -1559,22 +1837,74 @@ func renderQuitConfirmBox(W, manualPWM int, th Theme) string {
 		boxW = W
 	}
 
-	title := lipgloss.NewStyle().Foreground(th.Peach).Bold(true).
-		Render("⚠ Manual Fan Mode Active")
-	body := lipgloss.NewStyle().Foreground(th.Text).Render(fmt.Sprintf(
-		"The fan is currently locked in MANUAL mode at %d%% PWM.\n"+
-			"Leaving it in MANUAL mode disables automatic thermal fan curve\n"+
-			"control after PiVOLT exits.\n\n"+
-			"How would you like to exit?",
-		manualPWM))
-	optAuto := lipgloss.NewStyle().Foreground(th.Green).Bold(true).
-		Render("[A] / [Enter]  Restore AUTO thermal curve & quit (Recommended)")
-	optManual := lipgloss.NewStyle().Foreground(th.Peach).Bold(true).
-		Render(fmt.Sprintf("[M]            Keep MANUAL (%d%% PWM) & quit", manualPWM))
-	optCancel := lipgloss.NewStyle().Foreground(th.Muted).
-		Render("[Esc]          Cancel and return to dashboard")
+	govSummary := ""
+	if curGov != "" {
+		govSummary = fmt.Sprintf("CPU Governor: %s", curGov)
+		if govMod && initGov != "" {
+			govSummary += fmt.Sprintf(" (started as %s)", initGov)
+		}
+	}
 
-	content := title + "\n\n" + body + "\n\n" + optAuto + "\n" + optManual + "\n" + optCancel
+	var titleText, bodyText, restoreLabel, keepLabel string
+	var opts []string
+	switch {
+	case fanManual && govMod:
+		titleText = "⚠ Manual Fan & CPU Governor Active"
+		bodyText = fmt.Sprintf(
+			"Fan is locked in MANUAL at %d%% PWM.\n%s\n\nHow would you like to exit?",
+			manualPWM, govSummary,
+		)
+		restoreLabel = fmt.Sprintf("[A] / [Enter]  Restore AUTO fan & %s governor & quit (Recommended)", initGov)
+		keepLabel = fmt.Sprintf("[K] / [M]      Keep MANUAL (%d%%) & %s governor & quit", manualPWM, curGov)
+	case govMod:
+		titleText = "⚠ Non-Default CPU Governor Active"
+		if initGov != "" && initGov != curGov {
+			bodyText = fmt.Sprintf(
+				"%s\nKeeping %s will persist after PiVOLT exits.\n\nHow would you like to exit?",
+				govSummary, curGov,
+			)
+			if initGov == "ondemand" {
+				restoreLabel = "[A] / [Enter]  Restore ondemand (Pi default) & quit (Recommended)"
+			} else {
+				restoreLabel = fmt.Sprintf("[A] / [Enter]  Restore %s governor (at startup) & quit (Recommended)", initGov)
+			}
+		} else {
+			bodyText = fmt.Sprintf(
+				"CPU Governor: %s (Pi default is ondemand)\nKeeping %s will persist after PiVOLT exits.\n\nHow would you like to exit?",
+				curGov, curGov,
+			)
+			restoreLabel = "[A] / [Enter]  Reset to ondemand (Pi default) & quit (Recommended)"
+		}
+		keepLabel = fmt.Sprintf("[K] / [M]      Keep current (%s) governor & quit", curGov)
+	default:
+		titleText = "⚠ Manual Fan Mode Active"
+		extra := ""
+		if govSummary != "" {
+			extra = "\n" + govSummary
+		}
+		bodyText = fmt.Sprintf(
+			"The fan is currently locked in MANUAL mode at %d%% PWM.\n"+
+				"Leaving it in MANUAL mode disables automatic thermal fan curve\n"+
+				"control after PiVOLT exits.%s\n\n"+
+				"How would you like to exit?",
+			manualPWM, extra,
+		)
+		restoreLabel = "[A] / [Enter]  Restore AUTO thermal curve & quit (Recommended)"
+		keepLabel = fmt.Sprintf("[M]            Keep MANUAL (%d%% PWM) & quit", manualPWM)
+	}
+
+	title := lipgloss.NewStyle().Foreground(th.Peach).Bold(true).Render(titleText)
+	body := lipgloss.NewStyle().Foreground(th.Text).Render(bodyText)
+	opts = append(opts, lipgloss.NewStyle().Foreground(th.Green).Bold(true).Render(restoreLabel))
+	if govMod && hasOndemand && initGov != "ondemand" && initGov != curGov {
+		opts = append(opts, lipgloss.NewStyle().Foreground(th.Cyan).Bold(true).
+			Render("[O]            Reset to ondemand (Pi default) & quit"))
+	}
+	opts = append(opts, lipgloss.NewStyle().Foreground(th.Peach).Bold(true).Render(keepLabel))
+	opts = append(opts, lipgloss.NewStyle().Foreground(th.Muted).
+		Render("[Esc]          Cancel and return to dashboard"))
+
+	content := title + "\n\n" + body + "\n\n" + strings.Join(opts, "\n")
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(th.Peach).
@@ -1839,6 +2169,23 @@ func (m model) badgePills(th Theme) []string {
 			Bold(true).
 			Padding(0, 1).
 			Render("🎨 "+th.Name))
+	}
+	if time.Now().Before(m.govToastExp) {
+		if m.govErr != "" {
+			badges = append(badges, lipgloss.NewStyle().
+				Background(th.Red).
+				Foreground(th.Bg).
+				Bold(true).
+				Padding(0, 1).
+				Render("⚠ "+m.govErr))
+		} else if m.snap.CPUGovernor != "" {
+			badges = append(badges, lipgloss.NewStyle().
+				Background(th.Green).
+				Foreground(th.Bg).
+				Bold(true).
+				Padding(0, 1).
+				Render("⚙ "+m.snap.CPUGovernor))
+		}
 	}
 	return badges
 }
@@ -2838,7 +3185,7 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 
 // --- Footer ---
 
-func renderFooter(w int, sortByWatts, showRailVA bool, th Theme) string {
+func renderFooter(w int, sortByWatts, showRailVA bool, governor string, th Theme) string {
 	if w <= 0 {
 		return ""
 	}
@@ -2850,6 +3197,10 @@ func renderFooter(w int, sortByWatts, showRailVA bool, th Theme) string {
 	if showRailVA {
 		railLabel = "Watts"
 	}
+	govLabel := "Gov"
+	if governor != "" {
+		govLabel = "Gov: " + governor
+	}
 	pill := func(k, desc string, c lipgloss.Color) string {
 		return lipgloss.NewStyle().Background(c).Foreground(th.Bg).Bold(true).Render(" "+k+" ") +
 			lipgloss.NewStyle().Foreground(th.Text).Render(" "+desc+"  ")
@@ -2859,6 +3210,7 @@ func renderFooter(w int, sortByWatts, showRailVA bool, th Theme) string {
 		pill("M", "Fan Mode", th.Green) +
 		pill("+/-", "PWM", th.Peach) +
 		pill("B", "Stress Test", th.Peach) +
+		pill("G", govLabel, th.Green) +
 		pill("T", "Theme", th.Accent) +
 		pill("S", "Sort: "+sortLabel, th.Primary) +
 		pill("V", "Rails: "+railLabel, th.Cyan) +
@@ -2872,6 +3224,7 @@ func renderFooter(w int, sortByWatts, showRailVA bool, th Theme) string {
 		pill("M", "Fan Mode", th.Green) +
 		pill("+/-", "pwm", th.Peach) +
 		pill("B", "Stress Test", th.Peach) +
+		pill("G", "gov", th.Green) +
 		pill("T", "theme", th.Accent) +
 		pill("S", "sort", th.Primary) +
 		pill("V", "V/A", th.Cyan) +
@@ -2884,6 +3237,7 @@ func renderFooter(w int, sortByWatts, showRailVA bool, th Theme) string {
 	tiny := pill("Q", "quit", th.Red) +
 		pill("M", "Fan Mode", th.Green) +
 		pill("B", "Stress Test", th.Peach) +
+		pill("G", "gov", th.Green) +
 		pill("V", "V/A", th.Cyan) +
 		pill("T", "theme", th.Accent) +
 		pill("P", "pause", th.Yellow)
@@ -2891,7 +3245,7 @@ func renderFooter(w int, sortByWatts, showRailVA bool, th Theme) string {
 		return tiny
 	}
 
-	plain := lipgloss.NewStyle().Foreground(th.Muted).Render("Q quit  M Fan Mode  B Stress Test  T theme  P pause")
+	plain := lipgloss.NewStyle().Foreground(th.Muted).Render("Q quit  M Fan Mode  B Stress Test  G gov  T theme  P pause")
 	if ansi.StringWidth(plain) <= w {
 		return plain
 	}
@@ -3050,6 +3404,7 @@ type jsonSnapshot struct {
 	MaxCurrentMA int        `json:"max_current_ma"`
 	ARMFreqHz    uint64     `json:"arm_freq_hz"`
 	V3DFreqHz    uint64     `json:"v3d_freq_hz"`
+	CPUGovernor  string     `json:"cpu_governor,omitempty"`
 	CPUTempC     *float64   `json:"cpu_temp_c"`
 	PMICTempC    *float64   `json:"pmic_temp_c"`
 	NVMeTempC    *float64   `json:"nvme_temp_c"`
@@ -3090,6 +3445,7 @@ func snapshotJSON(snap Snapshot) ([]byte, error) {
 		MaxCurrentMA: snap.MaxCurrentMA,
 		ARMFreqHz:    snap.ARMFreqHz,
 		V3DFreqHz:    snap.V3DFreqHz,
+		CPUGovernor:  snap.CPUGovernor,
 		CPUTempC:     optFloat(snap.CPUTemp, snap.CPUTempOK),
 		PMICTempC:    optFloat(snap.PMICTemp, snap.PMICTempOK),
 		NVMeTempC:    optFloat(snap.NVMeTemp, snap.NVMeTempOK),
@@ -3144,7 +3500,7 @@ func (l *csvLogger) Write(snap Snapshot) error {
 		header := []string{
 			"timestamp", "total_watts", "ext5v_volts", "max_current_ma",
 			"cpu_temp_c", "pmic_temp_c", "nvme_temp_c",
-			"arm_hz", "v3d_hz", "fan_rpm", "fan_pwm_pct", "fan_mode", "throttled_hex",
+			"arm_hz", "v3d_hz", "cpu_governor", "fan_rpm", "fan_pwm_pct", "fan_mode", "throttled_hex",
 		}
 		for _, name := range l.railOrder {
 			header = append(header, "rail_"+name+"_w")
@@ -3170,6 +3526,7 @@ func (l *csvLogger) Write(snap Snapshot) error {
 		optTemp(snap.NVMeTemp, snap.NVMeTempOK),
 		strconv.FormatUint(snap.ARMFreqHz, 10),
 		strconv.FormatUint(snap.V3DFreqHz, 10),
+		snap.CPUGovernor,
 		strconv.Itoa(snap.FanRPM),
 		strconv.Itoa(snap.FanPWMPct),
 		snap.FanMode,
@@ -3246,21 +3603,43 @@ func main() {
 	stress := &stressRunner{}
 	defer stress.Stop()
 
-	restoreFan := func() {
+	restoreOnExit := func() {
 		fanMode, _ := reader.FanState()
 		if reader.IsPi5 && !reader.DemoMode && (reader.FanTouched() || fanMode == "MANUAL") && !reader.KeepManualOnExit() {
 			if err := reader.SetFan("AUTO", 0); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed to restore AUTO fan mode: %v\n", err)
 			}
 		}
+		switch reader.GovExitMode() {
+		case "keep":
+		case "ondemand":
+			if reader.IsPi5 && !reader.DemoMode {
+				if err := reader.SetGovernor("ondemand"); err != nil {
+					fmt.Fprintf(os.Stderr, "Warning: failed to set ondemand governor: %v\n", err)
+				}
+			}
+		default:
+			if govMod, initGov, curGov := reader.GovernorModified(); reader.IsPi5 && !reader.DemoMode && govMod {
+				if initGov != "" && initGov != curGov {
+					if err := reader.RestoreGovernor(); err != nil {
+						fmt.Fprintf(os.Stderr, "Warning: failed to restore %s governor: %v\n", initGov, err)
+					}
+				} else if def := reader.DefaultGovernor(); def != "" {
+					if err := reader.SetGovernor(def); err != nil {
+						fmt.Fprintf(os.Stderr, "Warning: failed to reset %s governor: %v\n", def, err)
+					}
+				}
+			}
+		}
 	}
 	defer func() {
 		if r := recover(); r != nil {
 			reader.SetKeepManualOnExit(false)
-			restoreFan()
+			reader.SetKeepGovOnExit(false)
+			restoreOnExit()
 			panic(r)
 		}
-		restoreFan()
+		restoreOnExit()
 	}()
 
 	p := tea.NewProgram(
@@ -3283,7 +3662,8 @@ func main() {
 		if _, ok := <-sigCh; ok {
 			stress.Stop()
 			reader.SetKeepManualOnExit(false)
-			restoreFan()
+			reader.SetKeepGovOnExit(false)
+			restoreOnExit()
 			p.Quit()
 		}
 	}()

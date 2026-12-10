@@ -20,6 +20,9 @@ func demoModel(w, h int) model {
 		IsPi5:        true,
 		BoardModel:   "Raspberry Pi 5 Model B Rev 1.0",
 		DemoMode:     true,
+		InitialGov:   "schedutil",
+		CurrentGov:   "schedutil",
+		DemoGov:      "schedutil",
 		FanMode:      "AUTO",
 		ManualPWMPct: 45,
 		CurveSteps:   readPi5ThermalCurve(),
@@ -521,7 +524,7 @@ func TestStressToggleAndBadge(t *testing.T) {
 	if !strings.Contains(badges, "STRESS TEST") {
 		t.Errorf("expected STRESS TEST badge pill, got %q", badges)
 	}
-	footer := ansi.Strip(renderFooter(76, true, false, themes[0]))
+	footer := ansi.Strip(renderFooter(76, true, false, "schedutil", themes[0]))
 	if !strings.Contains(footer, "Stress Test") {
 		t.Errorf("expected Stress Test button in small-screen footer, got %q", footer)
 	}
@@ -579,6 +582,93 @@ func TestCSVLogger(t *testing.T) {
 	}
 	if rows[0][0] != "timestamp" || rows[0][1] != "total_watts" {
 		t.Errorf("unexpected CSV header: %v", rows[0][:4])
+	}
+}
+
+func TestGovernorSwitcher(t *testing.T) {
+	govs := parseAvailableGovernors("conservative ondemand userspace powersave performance schedutil\n")
+	want := []string{"ondemand", "schedutil", "powersave", "performance"}
+	if len(govs) != len(want) {
+		t.Fatalf("parseAvailableGovernors = %v, want %v", govs, want)
+	}
+	for i := range want {
+		if govs[i] != want[i] {
+			t.Errorf("govs[%d] = %q, want %q", i, govs[i], want[i])
+		}
+	}
+
+	if got := nextGovernor("ondemand", govs); got != "schedutil" {
+		t.Errorf("next after ondemand = %q, want schedutil", got)
+	}
+	if got := nextGovernor("schedutil", govs); got != "powersave" {
+		t.Errorf("next after schedutil = %q, want powersave", got)
+	}
+	if got := nextGovernor("performance", govs); got != "ondemand" {
+		t.Errorf("next after performance = %q, want ondemand", got)
+	}
+
+	m := demoModel(140, 40)
+	m.reader.DemoGov = "schedutil"
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	if cmd == nil {
+		t.Fatal("expected cycleGovCmd on pressing 'g'")
+	}
+	msg := cmd()
+	m = next.(model)
+	next, _ = m.Update(msg)
+	m = next.(model)
+	if m.snap.CPUGovernor != "powersave" {
+		t.Errorf("CPUGovernor after 'g' = %q, want powersave", m.snap.CPUGovernor)
+	}
+
+	footer := ansi.Strip(renderFooter(160, true, false, m.snap.CPUGovernor, themes[0]))
+	if !strings.Contains(footer, "Gov: powersave") {
+		t.Errorf("expected 'Gov: powersave' in footer, got %q", footer)
+	}
+
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	m = next.(model)
+	if !m.showQuitConfirm || cmd != nil {
+		t.Fatalf("expected quit confirm dialog when governor modified, got showQuitConfirm=%v", m.showQuitConfirm)
+	}
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "Non-Default CPU Governor Active") || !strings.Contains(view, "powersave") || !strings.Contains(view, "ondemand") {
+		t.Errorf("expected 'Non-Default CPU Governor Active', 'powersave', and 'ondemand' option in View()")
+	}
+
+	// Non-demo Pi 5 starting already on a non-default governor (e.g. schedutil) should still prompt.
+	piReader := &HardwareReader{
+		IsPi5:      true,
+		AvailGovs:  []string{"ondemand", "schedutil", "powersave", "performance"},
+		InitialGov: "schedutil",
+		CurrentGov: "schedutil",
+	}
+	if mod, _, cur := piReader.GovernorModified(); !mod || cur != "schedutil" {
+		t.Errorf("expected GovernorModified=true when starting on non-default schedutil, got (%v, %q)", mod, cur)
+	}
+	box := ansi.Strip(renderQuitConfirmBox(120, false, 0, true, "schedutil", "schedutil", true, themes[0]))
+	if strings.Contains(box, "[O]") {
+		t.Errorf("did not expect duplicate [O] option when [A] already resets to ondemand, got:\n%s", box)
+	}
+
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}})
+	m = next.(model)
+	if cmd == nil || m.reader.GovExitMode() != "ondemand" {
+		t.Errorf("expected GovExitMode='ondemand' and quit cmd on 'o', got mode=%q", m.reader.GovExitMode())
+	}
+
+	m.showQuitConfirm = true
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	m = next.(model)
+	if cmd == nil || !m.reader.KeepGovOnExit() {
+		t.Errorf("expected KeepGovOnExit=true and quit cmd on 'k'")
+	}
+
+	if err := m.reader.RestoreGovernor(); err != nil {
+		t.Fatalf("RestoreGovernor failed: %v", err)
+	}
+	if mod, _, _ := m.reader.GovernorModified(); mod {
+		t.Error("expected GovernorModified=false after RestoreGovernor")
 	}
 }
 
