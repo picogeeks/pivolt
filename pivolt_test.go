@@ -403,6 +403,29 @@ func TestDecodeHealth(t *testing.T) {
 	}
 }
 
+func TestUSBPDMaxCurrent(t *testing.T) {
+	if got := parseUSBPDMaxCurrent([]byte{0x00, 0x00, 0x13, 0x88}); got != 5000 {
+		t.Errorf("parseUSBPDMaxCurrent(5000) = %d, want 5000", got)
+	}
+	if got := parseUSBPDMaxCurrent([]byte{0x00, 0x00, 0x0b, 0xb8}); got != 3000 {
+		t.Errorf("parseUSBPDMaxCurrent(3000) = %d, want 3000", got)
+	}
+	if got := parseUSBPDMaxCurrent([]byte{0x01, 0x02}); got != 0 {
+		t.Errorf("parseUSBPDMaxCurrent(short) = %d, want 0", got)
+	}
+
+	th := themes[0]
+	if got := ansi.Strip(renderExt5V("", 5.12, 5000, th)); got != "5.12V (5A PD)" {
+		t.Errorf("5000mA: got %q, want %q", got, "5.12V (5A PD)")
+	}
+	if got := ansi.Strip(renderExt5V("", 5.05, 3000, th)); got != "5.05V (⚠ 3A Cap)" {
+		t.Errorf("3000mA: got %q, want %q", got, "5.05V (⚠ 3A Cap)")
+	}
+	if got := ansi.Strip(renderExt5V("5V ", 5.05, 0, th)); got != "5V 5.05V" {
+		t.Errorf("0mA: got %q, want %q", got, "5V 5.05V")
+	}
+}
+
 func TestCalc60sStats(t *testing.T) {
 	m := model{}
 	peak, avg, energy, hist := m.calc60sStats()

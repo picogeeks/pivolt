@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"math"
@@ -181,6 +182,7 @@ type Snapshot struct {
 	IsDemo       bool
 	Rails        []RailReading
 	Ext5V        float64
+	MaxCurrentMA int
 	CPUTemp      float64
 	CPUTempOK    bool
 	PMICTemp     float64
@@ -208,6 +210,7 @@ type HardwareReader struct {
 	mu             sync.Mutex
 	IsPi5          bool
 	BoardModel     string
+	MaxCurrentMA   int
 	DemoMode       bool
 	VcgencmdPath   string
 	FanPWMPath     string
@@ -303,6 +306,23 @@ func readPi5ThermalCurve() []CurveStep {
 	return steps
 }
 
+// parseUSBPDMaxCurrent decodes a big-endian uint32 milliamps value from
+// /proc/device-tree/chosen/power/max_current.
+func parseUSBPDMaxCurrent(b []byte) int {
+	if len(b) != 4 {
+		return 0
+	}
+	return int(binary.BigEndian.Uint32(b))
+}
+
+func readUSBPDMaxCurrent() int {
+	b, err := os.ReadFile("/proc/device-tree/chosen/power/max_current")
+	if err != nil {
+		return 0
+	}
+	return parseUSBPDMaxCurrent(b)
+}
+
 func NewHardwareReader(forceDemo bool) *HardwareReader {
 	isPi5, model := detectPi5()
 	vcPath, _ := exec.LookPath("vcgencmd")
@@ -320,6 +340,7 @@ func NewHardwareReader(forceDemo bool) *HardwareReader {
 	}
 
 	if isPi5 {
+		hr.MaxCurrentMA = readUSBPDMaxCurrent()
 		matches, _ := filepath.Glob("/sys/class/hwmon/hwmon*")
 		for _, dir := range matches {
 			nameBytes, err := os.ReadFile(filepath.Join(dir, "name"))
@@ -553,6 +574,7 @@ func (hr *HardwareReader) Read() (Snapshot, error) {
 		IsDemo:       false,
 		Rails:        rails,
 		Ext5V:        ext5V,
+		MaxCurrentMA: hr.MaxCurrentMA,
 		CPUTemp:      cpuTemp,
 		CPUTempOK:    cpuTempOK,
 		PMICTemp:     pmicTemp,
@@ -633,6 +655,7 @@ func (hr *HardwareReader) readSimulated(fanMode string, manualPWM int) Snapshot 
 		IsDemo:       true,
 		Rails:        rails,
 		Ext5V:        5.12 - 0.14*load + (rand.Float64()-0.5)*0.01,
+		MaxCurrentMA: 5000,
 		CPUTemp:      cpuTemp,
 		CPUTempOK:    true,
 		PMICTemp:     40.0 + 15.0*load,
@@ -1632,13 +1655,11 @@ func (m model) vitalsColumn(w int, th Theme) []string {
 		pmicColor = th.Cyan
 	}
 
-	extColor := ext5VColor(snap.Ext5V, th)
-
 	lines := []string{
 		lbl.Render("BOARD") + val(snap.BoardModel, th.Text),
 		lbl.Render("CPU") + val(cpuText, cpuColor),
 		lbl.Render("PMIC") + val(pmicText, pmicColor),
-		lbl.Render("5V IN") + val(fmt.Sprintf("%.2fV", snap.Ext5V), extColor),
+		lbl.Render("5V IN") + truncateWidth(renderExt5V("", snap.Ext5V, snap.MaxCurrentMA, th), valW),
 		lbl.Render("STATUS") + truncateWidth(renderHealth(snap.ThrottledRaw, th), valW),
 	}
 	for i := range lines {
@@ -1758,6 +1779,33 @@ func ext5VColor(volts float64, th Theme) lipgloss.Color {
 	return th.Green
 }
 
+func formatUSBPDLabel(maxCurrentMA int) string {
+	if maxCurrentMA <= 0 {
+		return ""
+	}
+	amps := fmt.Sprintf("%dA", maxCurrentMA/1000)
+	if maxCurrentMA%1000 != 0 {
+		amps = fmt.Sprintf("%.1fA", float64(maxCurrentMA)/1000)
+	}
+	if maxCurrentMA >= 5000 {
+		return amps + " PD"
+	}
+	return "⚠ " + amps + " Cap"
+}
+
+func renderExt5V(prefix string, ext5V float64, maxCurrentMA int, th Theme) string {
+	extColor := ext5VColor(ext5V, th)
+	out := lipgloss.NewStyle().Foreground(extColor).Bold(true).Render(fmt.Sprintf("%s%.2fV", prefix, ext5V))
+	if pd := formatUSBPDLabel(maxCurrentMA); pd != "" {
+		pdColor := th.Muted
+		if maxCurrentMA < 5000 {
+			pdColor = th.Yellow
+		}
+		out += lipgloss.NewStyle().Foreground(pdColor).Render(" (" + pd + ")")
+	}
+	return out
+}
+
 func powerColorFor(watts float64, th Theme) lipgloss.Color {
 	switch {
 	case watts >= 9.0:
@@ -1781,14 +1829,12 @@ func (m model) vitalsInline(w int, th Theme) string {
 		pmicText = fmt.Sprintf("PMIC %.1f°C", snap.PMICTemp)
 		pmicColor = th.Cyan
 	}
-	extColor := ext5VColor(snap.Ext5V, th)
-
 	style := func(c lipgloss.Color) lipgloss.Style {
 		return lipgloss.NewStyle().Foreground(c).Bold(true)
 	}
 	items := []styledItem{
 		{text: cpuText, style: style(cpuColor)},
-		{text: fmt.Sprintf("5V %.2fV", snap.Ext5V), style: style(extColor)},
+		{text: renderExt5V("5V ", snap.Ext5V, snap.MaxCurrentMA, th), preStyled: true},
 		{text: pmicText, style: style(pmicColor)},
 		{text: renderHealth(snap.ThrottledRaw, th), preStyled: true},
 	}
