@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/csv"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"math"
@@ -12,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -788,8 +792,80 @@ type fanSetMsg struct {
 	err    error
 }
 
+type stressRunner struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	active bool
+}
+
+func (s *stressRunner) Active() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active
+}
+
+func (s *stressRunner) Toggle() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active {
+		if s.cancel != nil {
+			s.cancel()
+			s.cancel = nil
+		}
+		s.active = false
+		return false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.active = true
+	workers := runtime.NumCPU()
+	if workers < 1 {
+		workers = 1
+	}
+	for i := 0; i < workers; i++ {
+		go func() {
+			x := 1.000001
+			for {
+				for j := 0; j < 1024; j++ {
+					x = math.Sqrt(x*1.000001 + 1.0)
+					if x > 1e12 {
+						x = 1.000001
+					}
+				}
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+			}
+		}()
+	}
+	return true
+}
+
+func (s *stressRunner) Stop() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+	s.active = false
+}
+
 type model struct {
 	reader         *HardwareReader
+	stress         *stressRunner
+	logger         *csvLogger
 	interval       time.Duration
 	snap           Snapshot
 	hasSnap        bool
@@ -889,6 +965,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.sessionSumW += w
 		m.sessionSamples++
+		if m.logger != nil {
+			_ = m.logger.Write(newSnap)
+		}
 		return m, nil
 
 	case fanSetMsg:
@@ -912,11 +991,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.showQuitConfirm {
 			switch key {
 			case "a", "enter":
+				m.stress.Stop()
 				if m.reader != nil {
 					m.reader.SetKeepManualOnExit(false)
 				}
 				return m, tea.Quit
 			case "m":
+				m.stress.Stop()
 				if m.reader != nil {
 					m.reader.SetKeepManualOnExit(true)
 				}
@@ -924,6 +1005,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "esc", "c":
 				m.showQuitConfirm = false
 			case "ctrl+c":
+				m.stress.Stop()
 				if m.reader != nil {
 					m.reader.SetKeepManualOnExit(false)
 				}
@@ -934,6 +1016,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.showDemoNotice {
 			switch key {
 			case "q", "ctrl+c":
+				m.stress.Stop()
 				return m, tea.Quit
 			case "enter", " ", "esc":
 				m.showDemoNotice = false
@@ -948,12 +1031,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 			}
+			m.stress.Stop()
 			return m, tea.Quit
 		case "ctrl+c":
+			m.stress.Stop()
 			if m.reader != nil {
 				m.reader.SetKeepManualOnExit(false)
 			}
 			return m, tea.Quit
+		case "b":
+			if m.stress != nil {
+				m.stress.Toggle()
+			}
 		case "p":
 			m.paused = !m.paused
 		case "s":
@@ -1143,10 +1232,16 @@ func (m model) viewWide(W, H int, th Theme) string {
 	}
 	rightW := usableW - leftW - 1
 
-	header := panel(m.headerContent(leftW-4, top-2, th), leftW, top, th.Border)
-	fan := panel(m.fanContent(rightW-4, top-2, th), rightW, top, th.Cyan)
-	power := panel(m.powerContent(leftW-4, bottom-2, th), leftW, bottom, th.Accent)
-	rails := panel(m.renderRailsContent(rightW-4, bottom-2, th), rightW, bottom, th.Primary)
+	border := func(c lipgloss.Color) lipgloss.Color {
+		if m.stress.Active() {
+			return th.Red
+		}
+		return c
+	}
+	header := panel(m.headerContent(leftW-4, top-2, th), leftW, top, border(th.Border))
+	fan := panel(m.fanContent(rightW-4, top-2, th), rightW, top, border(th.Cyan))
+	power := panel(m.powerContent(leftW-4, bottom-2, th), leftW, bottom, border(th.Accent))
+	rails := panel(m.renderRailsContent(rightW-4, bottom-2, th), rightW, bottom, border(th.Primary))
 	footer := renderFooter(usableW, m.sortByWatts, m.showRailVA, th)
 
 	topRow := lipgloss.JoinHorizontal(lipgloss.Top, header, " ", fan)
@@ -1158,7 +1253,7 @@ func (m model) viewWide(W, H int, th Theme) string {
 	blocks = append(blocks, footer)
 	body := lipgloss.JoinVertical(lipgloss.Left, blocks...)
 
-	return panel(body, W, H, th.Border)
+	return panel(body, W, H, border(th.Border))
 }
 
 // stripTitleGap removes the blank spacer row that directly follows a panel's
@@ -1196,12 +1291,18 @@ func (m model) viewStacked(W, H int, th Theme) string {
 		[]float64{0.10, 0.15, 0.40, 0.35},
 	)
 
-	header := panel(m.headerContent(W-4, heights[0]-2, th), W, heights[0], th.Border)
+	border := func(c lipgloss.Color) lipgloss.Color {
+		if m.stress.Active() {
+			return th.Red
+		}
+		return c
+	}
+	header := panel(m.headerContent(W-4, heights[0]-2, th), W, heights[0], border(th.Border))
 	// Dense stacked layout: drop the title spacer row and let the same panel use
 	// that row for telemetry instead (this is what gives the rails an extra row).
-	fan := panel(stripTitleGap(m.fanContent(W-4, heights[1]-1, th)), W, heights[1], th.Cyan)
-	power := panel(stripTitleGap(m.powerContent(W-4, heights[2]-1, th)), W, heights[2], th.Accent)
-	rails := panel(stripTitleGap(m.renderRailsContent(W-4, heights[3]-1, th)), W, heights[3], th.Primary)
+	fan := panel(stripTitleGap(m.fanContent(W-4, heights[1]-1, th)), W, heights[1], border(th.Cyan))
+	power := panel(stripTitleGap(m.powerContent(W-4, heights[2]-1, th)), W, heights[2], border(th.Accent))
+	rails := panel(stripTitleGap(m.renderRailsContent(W-4, heights[3]-1, th)), W, heights[3], border(th.Primary))
 
 	// Keep the keybind row aligned with the panel content (border + padding).
 	footer := "  " + renderFooter(W-2, m.sortByWatts, m.showRailVA, th)
@@ -1711,6 +1812,17 @@ func (m model) badgePills(th Theme) []string {
 			Bold(true).
 			Padding(0, 1).
 			Render("DEMO"))
+	}
+	if m.stress.Active() {
+		stressStyle := lipgloss.NewStyle().
+			Background(th.Red).
+			Foreground(th.Bg).
+			Bold(true).
+			Padding(0, 1)
+		if m.tickCount%2 == 1 {
+			stressStyle = stressStyle.Background(th.Surface).Foreground(th.Red)
+		}
+		badges = append(badges, stressStyle.Render("🔥 STRESS TEST"))
 	}
 	if m.paused {
 		badges = append(badges, lipgloss.NewStyle().
@@ -2746,6 +2858,7 @@ func renderFooter(w int, sortByWatts, showRailVA bool, th Theme) string {
 	full := pill("Q", "Quit", th.Red) +
 		pill("M", "Fan Mode", th.Green) +
 		pill("+/-", "PWM", th.Peach) +
+		pill("B", "Stress Test", th.Peach) +
 		pill("T", "Theme", th.Accent) +
 		pill("S", "Sort: "+sortLabel, th.Primary) +
 		pill("V", "Rails: "+railLabel, th.Cyan) +
@@ -2758,6 +2871,7 @@ func renderFooter(w int, sortByWatts, showRailVA bool, th Theme) string {
 	compact := pill("Q", "quit", th.Red) +
 		pill("M", "Fan Mode", th.Green) +
 		pill("+/-", "pwm", th.Peach) +
+		pill("B", "Stress Test", th.Peach) +
 		pill("T", "theme", th.Accent) +
 		pill("S", "sort", th.Primary) +
 		pill("V", "V/A", th.Cyan) +
@@ -2769,6 +2883,7 @@ func renderFooter(w int, sortByWatts, showRailVA bool, th Theme) string {
 
 	tiny := pill("Q", "quit", th.Red) +
 		pill("M", "Fan Mode", th.Green) +
+		pill("B", "Stress Test", th.Peach) +
 		pill("V", "V/A", th.Cyan) +
 		pill("T", "theme", th.Accent) +
 		pill("P", "pause", th.Yellow)
@@ -2776,7 +2891,7 @@ func renderFooter(w int, sortByWatts, showRailVA bool, th Theme) string {
 		return tiny
 	}
 
-	plain := lipgloss.NewStyle().Foreground(th.Muted).Render("Q quit  M Fan Mode  T theme  P pause")
+	plain := lipgloss.NewStyle().Foreground(th.Muted).Render("Q quit  M Fan Mode  B Stress Test  T theme  P pause")
 	if ansi.StringWidth(plain) <= w {
 		return plain
 	}
@@ -2918,9 +3033,181 @@ func renderHealth(flags uint64, th Theme) string {
 	return out
 }
 
+type jsonRail struct {
+	Name  string  `json:"name"`
+	Label string  `json:"label"`
+	Volts float64 `json:"volts"`
+	Amps  float64 `json:"amps"`
+	Watts float64 `json:"watts"`
+}
+
+type jsonSnapshot struct {
+	Timestamp    time.Time  `json:"timestamp"`
+	BoardModel   string     `json:"board_model"`
+	IsDemo       bool       `json:"is_demo"`
+	TotalWatts   float64    `json:"total_watts"`
+	Ext5VVolts   float64    `json:"ext5v_volts"`
+	MaxCurrentMA int        `json:"max_current_ma"`
+	ARMFreqHz    uint64     `json:"arm_freq_hz"`
+	V3DFreqHz    uint64     `json:"v3d_freq_hz"`
+	CPUTempC     *float64   `json:"cpu_temp_c"`
+	PMICTempC    *float64   `json:"pmic_temp_c"`
+	NVMeTempC    *float64   `json:"nvme_temp_c"`
+	PCIeGen      string     `json:"pcie_gen,omitempty"`
+	ThrottledRaw uint64     `json:"throttled_raw"`
+	ThrottledHex string     `json:"throttled_hex"`
+	FanRPM       int        `json:"fan_rpm"`
+	FanPWMPct    int        `json:"fan_pwm_pct"`
+	FanMode      string     `json:"fan_mode"`
+	Rails        []jsonRail `json:"rails"`
+}
+
+func snapshotJSON(snap Snapshot) ([]byte, error) {
+	optFloat := func(v float64, ok bool) *float64 {
+		if !ok {
+			return nil
+		}
+		val := math.Round(v*100) / 100
+		return &val
+	}
+	rails := make([]jsonRail, len(snap.Rails))
+	for i, r := range snap.Rails {
+		rails[i] = jsonRail{
+			Name:  r.Name,
+			Label: r.Label,
+			Volts: r.Volts,
+			Amps:  r.Amps,
+			Watts: math.Round(r.Watts()*10000) / 10000,
+		}
+	}
+	sort.Slice(rails, func(i, j int) bool { return rails[i].Name < rails[j].Name })
+	payload := jsonSnapshot{
+		Timestamp:    snap.Timestamp,
+		BoardModel:   snap.BoardModel,
+		IsDemo:       snap.IsDemo,
+		TotalWatts:   math.Round(snap.TotalWatts()*10000) / 10000,
+		Ext5VVolts:   snap.Ext5V,
+		MaxCurrentMA: snap.MaxCurrentMA,
+		ARMFreqHz:    snap.ARMFreqHz,
+		V3DFreqHz:    snap.V3DFreqHz,
+		CPUTempC:     optFloat(snap.CPUTemp, snap.CPUTempOK),
+		PMICTempC:    optFloat(snap.PMICTemp, snap.PMICTempOK),
+		NVMeTempC:    optFloat(snap.NVMeTemp, snap.NVMeTempOK),
+		PCIeGen:      snap.PCIeGen,
+		ThrottledRaw: snap.ThrottledRaw,
+		ThrottledHex: fmt.Sprintf("0x%x", snap.ThrottledRaw),
+		FanRPM:       snap.FanRPM,
+		FanPWMPct:    snap.FanPWMPct,
+		FanMode:      snap.FanMode,
+		Rails:        rails,
+	}
+	return json.MarshalIndent(payload, "", "  ")
+}
+
+type csvLogger struct {
+	mu        sync.Mutex
+	file      *os.File
+	writer    *csv.Writer
+	railOrder []string
+}
+
+func newCSVLogger(path string) (*csvLogger, error) {
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, err
+	}
+	return &csvLogger{
+		file:   f,
+		writer: csv.NewWriter(f),
+	}, nil
+}
+
+func (l *csvLogger) Write(snap Snapshot) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.writer == nil {
+		return nil
+	}
+
+	railWatts := make(map[string]float64, len(snap.Rails))
+	for _, r := range snap.Rails {
+		railWatts[r.Name] = r.Watts()
+	}
+
+	if l.railOrder == nil {
+		l.railOrder = make([]string, 0, len(snap.Rails))
+		for _, r := range snap.Rails {
+			l.railOrder = append(l.railOrder, r.Name)
+		}
+		sort.Strings(l.railOrder)
+
+		header := []string{
+			"timestamp", "total_watts", "ext5v_volts", "max_current_ma",
+			"cpu_temp_c", "pmic_temp_c", "nvme_temp_c",
+			"arm_hz", "v3d_hz", "fan_rpm", "fan_pwm_pct", "fan_mode", "throttled_hex",
+		}
+		for _, name := range l.railOrder {
+			header = append(header, "rail_"+name+"_w")
+		}
+		if err := l.writer.Write(header); err != nil {
+			return err
+		}
+	}
+
+	optTemp := func(v float64, ok bool) string {
+		if !ok {
+			return ""
+		}
+		return fmt.Sprintf("%.2f", v)
+	}
+	row := []string{
+		snap.Timestamp.Format(time.RFC3339Nano),
+		fmt.Sprintf("%.4f", snap.TotalWatts()),
+		fmt.Sprintf("%.3f", snap.Ext5V),
+		strconv.Itoa(snap.MaxCurrentMA),
+		optTemp(snap.CPUTemp, snap.CPUTempOK),
+		optTemp(snap.PMICTemp, snap.PMICTempOK),
+		optTemp(snap.NVMeTemp, snap.NVMeTempOK),
+		strconv.FormatUint(snap.ARMFreqHz, 10),
+		strconv.FormatUint(snap.V3DFreqHz, 10),
+		strconv.Itoa(snap.FanRPM),
+		strconv.Itoa(snap.FanPWMPct),
+		snap.FanMode,
+		fmt.Sprintf("0x%x", snap.ThrottledRaw),
+	}
+	for _, name := range l.railOrder {
+		row = append(row, fmt.Sprintf("%.4f", railWatts[name]))
+	}
+	if err := l.writer.Write(row); err != nil {
+		return err
+	}
+	l.writer.Flush()
+	return l.writer.Error()
+}
+
+func (l *csvLogger) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.writer != nil {
+		l.writer.Flush()
+	}
+	if l.file != nil {
+		err := l.file.Close()
+		l.file = nil
+		l.writer = nil
+		return err
+	}
+	return nil
+}
+
 func main() {
 	interval := flag.Duration("interval", 500*time.Millisecond, "Telemetry refresh interval")
 	demo := flag.Bool("demo", false, "Force simulated Pi 5 telemetry")
+	jsonOut := flag.Bool("json", false, "Print a single telemetry snapshot as JSON and exit")
+	logPath := flag.String("log", "", "Stream telemetry snapshots to a CSV file")
 	flag.Parse()
 
 	refresh := *interval
@@ -2930,6 +3217,35 @@ func main() {
 	}
 
 	reader := NewHardwareReader(*demo)
+	if *jsonOut {
+		snap, err := reader.Read()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error reading telemetry: %v\n", err)
+			os.Exit(1)
+		}
+		out, err := snapshotJSON(snap)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error encoding JSON: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(string(out))
+		return
+	}
+
+	var logger *csvLogger
+	if *logPath != "" {
+		var err error
+		logger, err = newCSVLogger(*logPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error opening CSV log %q: %v\n", *logPath, err)
+			os.Exit(1)
+		}
+		defer logger.Close()
+	}
+
+	stress := &stressRunner{}
+	defer stress.Stop()
+
 	restoreFan := func() {
 		fanMode, _ := reader.FanState()
 		if reader.IsPi5 && !reader.DemoMode && (reader.FanTouched() || fanMode == "MANUAL") && !reader.KeepManualOnExit() {
@@ -2950,6 +3266,8 @@ func main() {
 	p := tea.NewProgram(
 		model{
 			reader:         reader,
+			stress:         stress,
+			logger:         logger,
 			interval:       refresh,
 			sessionStart:   time.Now(),
 			sortByWatts:    true,
@@ -2963,6 +3281,7 @@ func main() {
 	defer signal.Stop(sigCh)
 	go func() {
 		if _, ok := <-sigCh; ok {
+			stress.Stop()
 			reader.SetKeepManualOnExit(false)
 			restoreFan()
 			p.Quit()

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
@@ -502,6 +504,81 @@ func TestNVMeAndPCIeVisibility(t *testing.T) {
 	view := ansi.Strip(m.View())
 	if !strings.Contains(view, "Gen 3") || !strings.Contains(view, "NVMe") {
 		t.Errorf("View() missing NVMe/PCIe info")
+	}
+}
+
+func TestStressToggleAndBadge(t *testing.T) {
+	m := demoModel(120, 40)
+	m.stress = &stressRunner{}
+	defer m.stress.Stop()
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	m = next.(model)
+	if !m.stress.Active() {
+		t.Fatal("expected stress to be active after pressing 'b'")
+	}
+	badges := ansi.Strip(strings.Join(m.badgePills(themes[0]), " "))
+	if !strings.Contains(badges, "STRESS TEST") {
+		t.Errorf("expected STRESS TEST badge pill, got %q", badges)
+	}
+	footer := ansi.Strip(renderFooter(76, true, false, themes[0]))
+	if !strings.Contains(footer, "Stress Test") {
+		t.Errorf("expected Stress Test button in small-screen footer, got %q", footer)
+	}
+
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	m = next.(model)
+	if m.stress.Active() {
+		t.Error("expected stress to stop on quit")
+	}
+}
+
+func TestSnapshotJSON(t *testing.T) {
+	m := demoModel(120, 40)
+	data, err := snapshotJSON(m.snap)
+	if err != nil {
+		t.Fatalf("snapshotJSON failed: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if _, ok := parsed["total_watts"]; !ok {
+		t.Errorf("missing total_watts in JSON: %s", string(data))
+	}
+	if _, ok := parsed["rails"]; !ok {
+		t.Errorf("missing rails in JSON: %s", string(data))
+	}
+}
+
+func TestCSVLogger(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "telemetry.csv")
+	logger, err := newCSVLogger(path)
+	if err != nil {
+		t.Fatalf("newCSVLogger failed: %v", err)
+	}
+	m := demoModel(120, 40)
+	if err := logger.Write(m.snap); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open CSV failed: %v", err)
+	}
+	defer f.Close()
+	rows, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatalf("ReadAll CSV failed: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 CSV rows (header + 1 sample), got %d", len(rows))
+	}
+	if rows[0][0] != "timestamp" || rows[0][1] != "total_watts" {
+		t.Errorf("unexpected CSV header: %v", rows[0][:4])
 	}
 }
 
