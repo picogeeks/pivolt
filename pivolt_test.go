@@ -426,6 +426,53 @@ func TestUSBPDMaxCurrent(t *testing.T) {
 	}
 }
 
+func TestClockParsingAndFormatting(t *testing.T) {
+	if got := parseCPUFreqKHz("2400000\n"); got != 2_400_000_000 {
+		t.Errorf("parseCPUFreqKHz(2400000) = %d, want 2400000000", got)
+	}
+	if got := parseCPUFreqKHz("bad"); got != 0 {
+		t.Errorf("parseCPUFreqKHz(bad) = %d, want 0", got)
+	}
+
+	if got := parseClockHz("frequency(46)=910000000\n"); got != 910_000_000 {
+		t.Errorf("parseClockHz = %d, want 910000000", got)
+	}
+	if got := parseClockHz("invalid"); got != 0 {
+		t.Errorf("parseClockHz(invalid) = %d, want 0", got)
+	}
+
+	if got := formatFreqHz(2_400_000_000); got != "2.40 GHz" {
+		t.Errorf("formatFreqHz(2.4G) = %q, want %q", got, "2.40 GHz")
+	}
+	if got := formatFreqHz(910_000_000); got != "910 MHz" {
+		t.Errorf("formatFreqHz(910M) = %q, want %q", got, "910 MHz")
+	}
+	if got := formatFreqHz(0); got != "" {
+		t.Errorf("formatFreqHz(0) = %q, want empty", got)
+	}
+
+	m := demoModel(120, 40)
+	m.snap.ARMFreqHz = 2_400_000_000
+	m.snap.V3DFreqHz = 910_000_000
+	col := ansi.Strip(strings.Join(m.vitalsColumn(46, themes[0]), "\n"))
+	if !strings.Contains(col, "CPU 2.40GHz (ARM)") || !strings.Contains(col, "GPU 910MHz (V3D)") {
+		t.Errorf("vitalsColumn missing CPU (ARM) / GPU (V3D) clocks: %q", col)
+	}
+
+	view120 := ansi.Strip(m.View())
+	if !strings.Contains(view120, "2.40GHz") || !strings.Contains(view120, "910MHz") {
+		t.Errorf("120x40 View() missing ARM/V3D clocks")
+	}
+
+	mWide := demoModel(160, 40)
+	mWide.snap.ARMFreqHz = 2_400_000_000
+	mWide.snap.V3DFreqHz = 910_000_000
+	view160 := ansi.Strip(mWide.View())
+	if !strings.Contains(view160, "2.40G") || !strings.Contains(view160, "910M") {
+		t.Errorf("160x40 View() missing ARM/V3D clocks:\n%s", view160)
+	}
+}
+
 func TestCalc60sStats(t *testing.T) {
 	m := model{}
 	peak, avg, energy, hist := m.calc60sStats()

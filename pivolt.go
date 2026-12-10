@@ -183,6 +183,8 @@ type Snapshot struct {
 	Rails        []RailReading
 	Ext5V        float64
 	MaxCurrentMA int
+	ARMFreqHz    uint64
+	V3DFreqHz    uint64
 	CPUTemp      float64
 	CPUTempOK    bool
 	PMICTemp     float64
@@ -228,6 +230,7 @@ var (
 	adcRegex      = regexp.MustCompile(`^\s*([A-Z0-9_]+)_([AV])\s+(?:current|volt)\(\d+\)=([0-9.]+)[AV]`)
 	tempRegex     = regexp.MustCompile(`temp=([0-9.]+)`)
 	throttleRegex = regexp.MustCompile(`throttled=0x([0-9a-fA-F]+)`)
+	clockRegex    = regexp.MustCompile(`frequency\(\d+\)=([0-9]+)`)
 )
 
 func detectPi5() (bool, string) {
@@ -526,6 +529,34 @@ func parseADC(adcOut string) ([]RailReading, float64) {
 	return rails, volts["EXT5V"]
 }
 
+func parseCPUFreqKHz(raw string) uint64 {
+	khz, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return khz * 1000
+}
+
+func parseClockHz(out string) uint64 {
+	m := clockRegex.FindStringSubmatch(out)
+	if len(m) != 2 {
+		return 0
+	}
+	hz, err := strconv.ParseUint(m[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return hz
+}
+
+func readARMFreqHz() uint64 {
+	b, err := os.ReadFile("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
+	if err != nil {
+		return 0
+	}
+	return parseCPUFreqKHz(string(b))
+}
+
 func (hr *HardwareReader) Read() (Snapshot, error) {
 	fanMode, manualPWM := hr.FanState()
 
@@ -548,6 +579,12 @@ func (hr *HardwareReader) Read() (Snapshot, error) {
 		if tm := throttleRegex.FindStringSubmatch(tOut); len(tm) == 2 {
 			throttled, _ = strconv.ParseUint(tm[1], 16, 64)
 		}
+	}
+
+	armFreqHz := readARMFreqHz()
+	var v3dFreqHz uint64
+	if vOut, err := hr.runVcgencmd("measure_clock", "v3d"); err == nil {
+		v3dFreqHz = parseClockHz(vOut)
 	}
 
 	fanRPM := 0
@@ -575,6 +612,8 @@ func (hr *HardwareReader) Read() (Snapshot, error) {
 		Rails:        rails,
 		Ext5V:        ext5V,
 		MaxCurrentMA: hr.MaxCurrentMA,
+		ARMFreqHz:    armFreqHz,
+		V3DFreqHz:    v3dFreqHz,
 		CPUTemp:      cpuTemp,
 		CPUTempOK:    cpuTempOK,
 		PMICTemp:     pmicTemp,
@@ -656,6 +695,8 @@ func (hr *HardwareReader) readSimulated(fanMode string, manualPWM int) Snapshot 
 		Rails:        rails,
 		Ext5V:        5.12 - 0.14*load + (rand.Float64()-0.5)*0.01,
 		MaxCurrentMA: 5000,
+		ARMFreqHz:    uint64((1.5 + 0.9*load) * 1e9),
+		V3DFreqHz:    uint64((500 + 410*load) * 1e6),
 		CPUTemp:      cpuTemp,
 		CPUTempOK:    true,
 		PMICTemp:     40.0 + 15.0*load,
@@ -1627,9 +1668,19 @@ func (m model) badgePills(th Theme) []string {
 	return badges
 }
 
+func formatFreqHz(hz uint64) string {
+	if hz == 0 {
+		return ""
+	}
+	if hz >= 1_000_000_000 {
+		return fmt.Sprintf("%.2f GHz", float64(hz)/1e9)
+	}
+	return fmt.Sprintf("%d MHz", (hz+500_000)/1_000_000)
+}
+
 func (m model) vitalsColumn(w int, th Theme) []string {
 	snap := m.snap
-	labelW := 8
+	labelW := 7
 	if w < 16 {
 		labelW = 6
 	}
@@ -1648,17 +1699,60 @@ func (m model) vitalsColumn(w int, th Theme) []string {
 		cpuText = fmt.Sprintf("%.1f°C", snap.CPUTemp)
 		cpuColor = cpuTempColor(snap.CPUTemp, th)
 	}
-
 	pmicText, pmicColor := "N/A", th.Muted
 	if snap.PMICTempOK {
 		pmicText = fmt.Sprintf("%.1f°C", snap.PMICTemp)
 		pmicColor = th.Cyan
 	}
+	cpuPrefix := "CPU "
+	if valW < 24 {
+		cpuPrefix = ""
+	}
+	tempsLine := truncateWidth(
+		lipgloss.NewStyle().Foreground(th.Muted).Render(cpuPrefix)+
+			lipgloss.NewStyle().Foreground(cpuColor).Bold(true).Render(cpuText)+
+			lipgloss.NewStyle().Foreground(th.Muted).Render(" • PMIC ")+
+			lipgloss.NewStyle().Foreground(pmicColor).Bold(true).Render(pmicText),
+		valW,
+	)
+
+	armText, armColor := "N/A", th.Muted
+	if armFreq := formatFreqHz(snap.ARMFreqHz); armFreq != "" {
+		armText, armColor = strings.ReplaceAll(armFreq, " ", ""), th.Text
+		if valW < 24 {
+			armText = strings.TrimSuffix(armText, "Hz")
+		}
+	}
+	v3dText, v3dColor := "N/A", th.Muted
+	if v3dFreq := formatFreqHz(snap.V3DFreqHz); v3dFreq != "" {
+		v3dText, v3dColor = strings.ReplaceAll(v3dFreq, " ", ""), th.Cyan
+		if valW < 24 {
+			v3dText = strings.TrimSuffix(v3dText, "Hz")
+		}
+	}
+	muted := func(s string) string { return lipgloss.NewStyle().Foreground(th.Muted).Render(s) }
+	armSuffix, v3dSuffix := "", ""
+	if valW >= 36 {
+		if armText != "N/A" {
+			armSuffix = " (ARM)"
+		}
+		if v3dText != "N/A" {
+			v3dSuffix = " (V3D)"
+		}
+	}
+	clocksLine := truncateWidth(
+		muted("CPU ")+
+			lipgloss.NewStyle().Foreground(armColor).Bold(true).Render(armText)+
+			muted(armSuffix+" • GPU ")+
+			lipgloss.NewStyle().Foreground(v3dColor).Bold(true).Render(v3dText)+
+			muted(v3dSuffix),
+		valW,
+	)
 
 	lines := []string{
 		lbl.Render("BOARD") + val(snap.BoardModel, th.Text),
-		lbl.Render("CPU") + val(cpuText, cpuColor),
-		lbl.Render("PMIC") + val(pmicText, pmicColor),
+		lbl.Render("TEMP") + tempsLine,
+		lbl.Render("FREQ") + clocksLine,
 		lbl.Render("5V IN") + truncateWidth(renderExt5V("", snap.Ext5V, snap.MaxCurrentMA, th), valW),
 		lbl.Render("STATUS") + truncateWidth(renderHealth(snap.ThrottledRaw, th), valW),
 	}
@@ -1832,12 +1926,20 @@ func (m model) vitalsInline(w int, th Theme) string {
 	style := func(c lipgloss.Color) lipgloss.Style {
 		return lipgloss.NewStyle().Foreground(c).Bold(true)
 	}
+	if armFreq := formatFreqHz(snap.ARMFreqHz); armFreq != "" {
+		cpuText += " (" + strings.ReplaceAll(armFreq, " ", "") + ")"
+	}
 	items := []styledItem{
 		{text: cpuText, style: style(cpuColor)},
-		{text: renderExt5V("5V ", snap.Ext5V, snap.MaxCurrentMA, th), preStyled: true},
-		{text: pmicText, style: style(pmicColor)},
-		{text: renderHealth(snap.ThrottledRaw, th), preStyled: true},
 	}
+	if v3dFreq := formatFreqHz(snap.V3DFreqHz); v3dFreq != "" {
+		items = append(items, styledItem{text: "GPU " + strings.ReplaceAll(v3dFreq, " ", ""), style: style(th.Cyan)})
+	}
+	items = append(items,
+		styledItem{text: renderExt5V("5V ", snap.Ext5V, snap.MaxCurrentMA, th), preStyled: true},
+		styledItem{text: pmicText, style: style(pmicColor)},
+		styledItem{text: renderHealth(snap.ThrottledRaw, th), preStyled: true},
+	)
 	return joinItemsFit(items, "  ", w)
 }
 
