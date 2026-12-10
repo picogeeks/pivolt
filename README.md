@@ -4,7 +4,7 @@ Real-time **Raspberry Pi 5** power telemetry and PWM active-cooler fan control i
 
 ## Features
 - **Live PMIC Rail Telemetry:** Per-rail voltage, current, wattage, share percentage, and load bars via `vcgencmd pmic_read_adc`.
-- **Power Consumption & Sparkline:** 60-second multi-row sparkline plus Peak, Average, and Energy (`mWh`) metrics for both the last 60 seconds and the full session.
+- **Power Consumption & Sparkline:** 60-second high-resolution Braille power graph plus Peak, Average, and Energy (`mWh`) metrics for both the last 60 seconds and the full session.
 - **Active Cooler PWM Control:** Displays the Pi 5 thermal trip-point curve and allows switching between `AUTO` and `MANUAL` PWM duty cycle (`0–100%`).
 - **System Vitals & Health:** CPU, PMIC, and NVMe SSD temperatures, PCIe link speed (`Gen 2` / `Gen 3`), live CPU (`ARM`) and GPU (`V3D`) frequencies, 5V input rail with USB-PD negotiated current (`5A PD` / `⚠ 3A Cap`), and active + historical `vcgencmd get_throttled` flag decoding.
 - **Built-in Stress Test (`B`) & Governor Switcher (`G`):** Spawns multi-core floating-point load workers (`runtime.NumCPU()`) with a blinking `🔥 STRESS TEST` badge and red panel borders, and cycles the Linux CPU governor (`ondemand` → `schedutil` → `powersave` → `performance`).

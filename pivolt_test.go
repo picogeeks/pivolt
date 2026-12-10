@@ -1007,3 +1007,35 @@ func TestRailVoltsAmpsToggleAndWideBoth(t *testing.T) {
 		}
 	}
 }
+
+func TestBrailleSparkline(t *testing.T) {
+	th := themes[0]
+	empty := ansi.Strip(renderMultiRowSparkline(nil, 40, 4, th))
+	lines := strings.Split(empty, "\n")
+	if len(lines) != 4 {
+		t.Fatalf("empty sparkline rows = %d, want 4", len(lines))
+	}
+	if !strings.Contains(lines[3], "0.0W ┤") {
+		t.Errorf("expected Y-axis baseline on empty sparkline, got %q", lines[3])
+	}
+
+	hist := []float64{3.2, 3.8, 4.5, 6.2, 8.9, 7.4, 5.1, 4.0}
+	out := ansi.Strip(renderMultiRowSparkline(hist, 50, 5, th))
+	outLines := strings.Split(out, "\n")
+	if len(outLines) != 5 {
+		t.Fatalf("sparkline rows = %d, want 5", len(outLines))
+	}
+	if !strings.Contains(outLines[0], "8.9W ┤") || !strings.Contains(outLines[4], "3.2W ┤") {
+		t.Errorf("expected min/max Y-axis labels (8.9W / 3.2W), got:\n%s", out)
+	}
+	hasBraille := false
+	for _, r := range out {
+		if r >= 0x2800 && r <= 0x28FF {
+			hasBraille = true
+			break
+		}
+	}
+	if !hasBraille {
+		t.Errorf("expected Braille graph characters, got:\n%s", out)
+	}
+}

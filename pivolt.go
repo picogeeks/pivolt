@@ -3317,22 +3317,49 @@ func renderThinBar(width int, ratio float64, fillColor, emptyColor lipgloss.Colo
 }
 
 func renderMultiRowSparkline(history []float64, width, height int, th Theme) string {
-	subBlocks := []rune(" ▁▂▃▄▅▆▇█")
-	if len(history) == 0 {
-		var emptyRows []string
-		for r := 0; r < height; r++ {
-			if r == height-1 {
-				emptyRows = append(emptyRows, lipgloss.NewStyle().Foreground(th.Muted).Render(strings.Repeat("·", width)))
-			} else {
-				emptyRows = append(emptyRows, strings.Repeat(" ", width))
-			}
-		}
-		return strings.Join(emptyRows, "\n")
+	if width <= 0 || height <= 0 {
+		return ""
+	}
+	muted := func(s string) string { return lipgloss.NewStyle().Foreground(th.Muted).Render(s) }
+
+	showAxis := width >= 22 && height >= 2
+	axisW := 0
+	if showAxis {
+		axisW = 7 // e.g. "12.3W ┤"
+	}
+	plotW := width - axisW
+	if plotW < 1 {
+		plotW = width
+		showAxis = false
 	}
 
+	if len(history) == 0 {
+		rows := make([]string, height)
+		for r := 0; r < height; r++ {
+			prefix := ""
+			if showAxis {
+				if r == height-1 {
+					prefix = muted(" 0.0W ┤")
+				} else {
+					prefix = muted("      │")
+				}
+			}
+			if r == height-1 {
+				rows[r] = prefix + muted(strings.Repeat("─", plotW))
+			} else {
+				rows[r] = prefix + strings.Repeat(" ", plotW)
+			}
+		}
+		return strings.Join(rows, "\n")
+	}
+
+	// Each Braille character is 2 dots wide by 4 dots tall.
+	dotW := plotW * 2
+	dotH := height * 4
+
 	samples := history
-	if len(samples) > width {
-		samples = samples[len(samples)-width:]
+	if len(samples) > dotW {
+		samples = samples[len(samples)-dotW:]
 	}
 
 	lo, hi := samples[0], samples[0]
@@ -3346,41 +3373,110 @@ func renderMultiRowSparkline(history []float64, width, height int, th Theme) str
 	}
 	span := math.Max(hi-lo, 0.35)
 
-	rows := make([]strings.Builder, height)
-	for _, v := range samples {
+	// Right-align samples so the live edge is always on the right.
+	startX := dotW - len(samples)
+	yDots := make([]int, len(samples))
+	for i, v := range samples {
 		norm := (v - lo) / span
-		totalUnits := norm * float64(height*8)
-		if totalUnits < 1 {
-			totalUnits = 1
+		h := int(math.Round(norm * float64(dotH-1)))
+		if h < 0 {
+			h = 0
+		} else if h >= dotH {
+			h = dotH - 1
 		}
+		yDots[i] = h
+	}
 
-		c := th.Green
-		if v >= 9.0 {
-			c = th.Red
-		} else if v >= 5.5 {
-			c = th.Yellow
-		} else if v >= 4.0 {
-			c = th.Cyan
+	brailleBits := [4][2]rune{
+		{0x01, 0x08},
+		{0x02, 0x10},
+		{0x04, 0x20},
+		{0x40, 0x80},
+	}
+
+	// Build a dot-height grid for each cell (row, col) and fill from bottom up
+	// to the curve, connecting consecutive samples for a smooth area trend.
+	cells := make([][]rune, height)
+	for r := 0; r < height; r++ {
+		cells[r] = make([]rune, plotW)
+	}
+	setDot := func(x, yFromBottom int) {
+		if x < 0 || x >= dotW || yFromBottom < 0 || yFromBottom >= dotH {
+			return
 		}
-		cellStyle := lipgloss.NewStyle().Foreground(c)
+		yFromTop := dotH - 1 - yFromBottom
+		cellRow := yFromTop / 4
+		subRow := yFromTop % 4
+		cellCol := x / 2
+		subCol := x % 2
+		cells[cellRow][cellCol] |= brailleBits[subRow][subCol]
+	}
 
-		for r := 0; r < height; r++ {
-			rowFromBottom := height - 1 - r
-			rowBase := float64(rowFromBottom * 8)
-			fill := int(math.Round(totalUnits - rowBase))
-			if fill <= 0 {
-				rows[r].WriteRune(' ')
-			} else if fill >= 8 {
-				rows[r].WriteString(cellStyle.Render("█"))
-			} else {
-				rows[r].WriteString(cellStyle.Render(string(subBlocks[fill])))
+	for i, h := range yDots {
+		x := startX + i
+		for y := 0; y <= h; y++ {
+			setDot(x, y)
+		}
+		// Connect vertically to previous sample for steep spikes/drops.
+		if i > 0 {
+			prev := yDots[i-1]
+			if prev > h {
+				for y := h; y <= prev; y++ {
+					setDot(x, y)
+				}
 			}
+		}
+	}
+
+	rowColor := func(r int) lipgloss.Color {
+		if height == 1 {
+			return powerColorFor(samples[len(samples)-1], th)
+		}
+		frac := float64(height-1-r) / float64(height-1)
+		rowWatt := lo + span*frac
+		switch {
+		case rowWatt >= 9.0 || frac >= 0.85:
+			return th.Red
+		case rowWatt >= 5.5 || frac >= 0.55:
+			return th.Yellow
+		case frac >= 0.25:
+			return th.Green
+		default:
+			return th.Cyan
 		}
 	}
 
 	out := make([]string, height)
 	for r := 0; r < height; r++ {
-		out[r] = rows[r].String()
+		var line strings.Builder
+		if showAxis {
+			switch r {
+			case 0:
+				line.WriteString(muted(fmt.Sprintf("%4.1fW ┤", hi)))
+			case height - 1:
+				line.WriteString(muted(fmt.Sprintf("%4.1fW ┤", lo)))
+			default:
+				line.WriteString(muted("      │"))
+			}
+		}
+		st := lipgloss.NewStyle().Foreground(rowColor(r))
+		var seg strings.Builder
+		flushSeg := func() {
+			if seg.Len() > 0 {
+				line.WriteString(st.Render(seg.String()))
+				seg.Reset()
+			}
+		}
+		for c := 0; c < plotW; c++ {
+			if cells[r][c] == 0 {
+				flushSeg()
+				line.WriteRune(' ')
+			} else {
+				seg.WriteRune(0x2800 + cells[r][c])
+			}
+		}
+		flushSeg()
+		out[r] = line.String()
 	}
 	return strings.Join(out, "\n")
 }
