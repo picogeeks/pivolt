@@ -30,14 +30,14 @@ go run pivolt.go --demo --log telemetry.csv
 # Cross-compile a standalone ARM64 binary for Raspberry Pi 5
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o pivolt pivolt.go
 
-# Run on Raspberry Pi 5 (sudo required for manual PWM writes to sysfs)
+# Run on Raspberry Pi 5 (sudo required for manual PWM & CPU governor writes to sysfs)
 sudo ./pivolt
 ```
 
 ## Keybindings
 | Key | Action |
 | --- | --- |
-| `Q` / `Ctrl+C` | Quit (restores `AUTO` fan mode if `MANUAL` was used) |
+| `Q` / `Ctrl+C` | Quit (prompts to restore/reset when `MANUAL` fan or non-default CPU governor is active) |
 | `M` | Toggle fan mode (`AUTO` / `MANUAL`) |
 | `+` / `-` | Adjust manual fan PWM duty cycle by ±5% |
 | `B` | Toggle built-in multi-core CPU stress test |
