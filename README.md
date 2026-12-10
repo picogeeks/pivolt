@@ -34,6 +34,7 @@ sudo ./pivolt
 | `+` / `-` | Adjust manual fan PWM duty cycle by ±5% |
 | `T` | Cycle color theme |
 | `S` | Toggle PMIC rail sort order (`Watts` / `Name`) |
+| `V` | Toggle PMIC rails between Power (`W`/`%`) and Voltage/Current (`V`/`A`) (wide terminals show both) |
 | `R` | Reset session statistics |
 | `P` | Pause / resume telemetry polling |
 

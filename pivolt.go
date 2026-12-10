@@ -641,8 +641,7 @@ func (hr *HardwareReader) readSimulated(fanMode string, manualPWM int) Snapshot 
 		FanRPM:       fanRPM,
 		FanPWMPct:    fanPWM,
 		FanMode:      fanMode,
-		HasFanPWM:    true,
-		HasFanRPM:    true,
+		HasFanPWM:    true, HasFanRPM:    true,
 		CurveSteps:   hr.CurveSteps,
 	}
 }
@@ -676,7 +675,8 @@ type model struct {
 	sessionSamples int
 	sessionEnergyW float64
 	sessionStart   time.Time
-	sortByWatts    bool
+	sortByWatts     bool
+	showRailVA      bool
 	paused          bool
 	showDemoNotice  bool
 	showQuitConfirm bool
@@ -831,6 +831,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.paused = !m.paused
 		case "s":
 			m.sortByWatts = !m.sortByWatts
+		case "v":
+			m.showRailVA = !m.showRailVA
 		case "t":
 			m.themeIdx = (m.themeIdx + 1) % len(themes)
 			m.themeToastExp = time.Now().Add(2500 * time.Millisecond)
@@ -1018,7 +1020,7 @@ func (m model) viewWide(W, H int, th Theme) string {
 	fan := panel(m.fanContent(rightW-4, top-2, th), rightW, top, th.Cyan)
 	power := panel(m.powerContent(leftW-4, bottom-2, th), leftW, bottom, th.Accent)
 	rails := panel(m.renderRailsContent(rightW-4, bottom-2, th), rightW, bottom, th.Primary)
-	footer := renderFooter(usableW, m.sortByWatts, th)
+	footer := renderFooter(usableW, m.sortByWatts, m.showRailVA, th)
 
 	topRow := lipgloss.JoinHorizontal(lipgloss.Top, header, " ", fan)
 	bottomRow := lipgloss.JoinHorizontal(lipgloss.Top, power, " ", rails)
@@ -1075,7 +1077,7 @@ func (m model) viewStacked(W, H int, th Theme) string {
 	rails := panel(stripTitleGap(m.renderRailsContent(W-4, heights[3]-1, th)), W, heights[3], th.Primary)
 
 	// Keep the keybind row aligned with the panel content (border + padding).
-	footer := "  " + renderFooter(W-2, m.sortByWatts, th)
+	footer := "  " + renderFooter(W-2, m.sortByWatts, m.showRailVA, th)
 
 	blocks := []string{header, fan, power, rails}
 	if gap > 0 {
@@ -1631,14 +1633,13 @@ func (m model) vitalsColumn(w int, th Theme) []string {
 	}
 
 	extColor := ext5VColor(snap.Ext5V, th)
-	healthStr, healthColor := decodeHealth(snap.ThrottledRaw, th)
 
 	lines := []string{
 		lbl.Render("BOARD") + val(snap.BoardModel, th.Text),
 		lbl.Render("CPU") + val(cpuText, cpuColor),
 		lbl.Render("PMIC") + val(pmicText, pmicColor),
 		lbl.Render("5V IN") + val(fmt.Sprintf("%.2fV", snap.Ext5V), extColor),
-		lbl.Render("STATUS") + val(healthStr, healthColor),
+		lbl.Render("STATUS") + truncateWidth(renderHealth(snap.ThrottledRaw, th), valW),
 	}
 	for i := range lines {
 		lines[i] = fitLine(lines[i], w)
@@ -1685,14 +1686,21 @@ func (m model) brandLine(w int, th Theme) string {
 }
 
 type styledItem struct {
-	text  string
-	style lipgloss.Style
+	text      string
+	style     lipgloss.Style
+	preStyled bool
 }
 
 func joinItemsFit(items []styledItem, sep string, w int) string {
 	var b strings.Builder
 	cur := 0
 	sepW := ansi.StringWidth(sep)
+	renderItem := func(it styledItem, s string) string {
+		if it.preStyled {
+			return s
+		}
+		return it.style.Render(s)
+	}
 	for idx, it := range items {
 		tw := ansi.StringWidth(it.text)
 		if tw == 0 {
@@ -1718,13 +1726,13 @@ func joinItemsFit(items []styledItem, sep string, w int) string {
 			if cur > 0 {
 				b.WriteString(sep)
 			}
-			b.WriteString(it.style.Render(truncateWidth(it.text, room)))
+			b.WriteString(renderItem(it, truncateWidth(it.text, room)))
 			return b.String()
 		}
 		if cur > 0 {
 			b.WriteString(sep)
 		}
-		b.WriteString(it.style.Render(it.text))
+		b.WriteString(renderItem(it, it.text))
 		cur += need
 	}
 	return b.String()
@@ -1774,16 +1782,15 @@ func (m model) vitalsInline(w int, th Theme) string {
 		pmicColor = th.Cyan
 	}
 	extColor := ext5VColor(snap.Ext5V, th)
-	healthStr, healthColor := decodeHealth(snap.ThrottledRaw, th)
 
 	style := func(c lipgloss.Color) lipgloss.Style {
 		return lipgloss.NewStyle().Foreground(c).Bold(true)
 	}
 	items := []styledItem{
-		{cpuText, style(cpuColor)},
-		{fmt.Sprintf("5V %.2fV", snap.Ext5V), style(extColor)},
-		{pmicText, style(pmicColor)},
-		{healthStr, style(healthColor)},
+		{text: cpuText, style: style(cpuColor)},
+		{text: fmt.Sprintf("5V %.2fV", snap.Ext5V), style: style(extColor)},
+		{text: pmicText, style: style(pmicColor)},
+		{text: renderHealth(snap.ThrottledRaw, th), preStyled: true},
 	}
 	return joinItemsFit(items, "  ", w)
 }
@@ -2025,29 +2032,6 @@ func (m model) powerContent(w, h int, th Theme) string {
 		return ""
 	}
 	snap := m.snap
-
-	if !snap.HasFanPWM {
-		pill := lipgloss.NewStyle().Background(th.Yellow).Foreground(th.Bg).Bold(true).Padding(0, 1).Render("NO FAN")
-		msg := lipgloss.NewStyle().Foreground(th.Yellow).Bold(true).Render("No PWM Fan detected")
-		lines := make([]string, 0, h)
-		if h >= 3 {
-			lines = append(lines, lipgloss.NewStyle().Foreground(th.Cyan).Bold(true).Render("❄️  FAN CONTROL ")+
-				lipgloss.NewStyle().Foreground(th.Muted).Render("(PWM)"))
-		}
-		if h >= 4 {
-			lines = append(lines, "")
-		}
-		lines = append(lines, pill+"  "+msg)
-		curveRoom := h - len(lines)
-		curve := m.curveLines(w, curveRoom, th)
-		if len(curve) > 0 {
-			if curveRoom > len(curve) {
-				lines = append(lines, "")
-			}
-			lines = append(lines, curve...)
-		}
-		return strings.Join(lines, "\n")
-	}
 	watts := snap.TotalWatts()
 	powerColor := powerColorFor(watts, th)
 
@@ -2219,12 +2203,19 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 	railColors := []lipgloss.Color{th.Cyan, th.Green, th.Yellow, th.Accent, th.Peach, th.Primary}
 	title := lipgloss.NewStyle().Foreground(th.Primary).Bold(true).Render("⚡ PMIC POWER RAILS")
 
+	railInlineVal := func(r RailReading) string {
+		if m.showRailVA {
+			return fmt.Sprintf(" %.2fV/%.2fA", r.Volts, r.Amps)
+		}
+		return fmt.Sprintf(" %.2fW", r.Watts())
+	}
+
 	if h == 1 {
 		items := make([]string, 0, len(rails))
 		for i, r := range rails {
 			c := railColors[i%len(railColors)]
 			items = append(items, lipgloss.NewStyle().Foreground(c).Bold(true).Render(r.Label)+
-				lipgloss.NewStyle().Foreground(th.Text).Render(fmt.Sprintf(" %.2fW", r.Watts())))
+				lipgloss.NewStyle().Foreground(th.Text).Render(railInlineVal(r)))
 		}
 		lines := wrapStyled(items, "  ", 2, w, 1)
 		if len(lines) == 0 {
@@ -2259,7 +2250,7 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 		for i, r := range rails {
 			c := railColors[i%len(railColors)]
 			items = append(items, lipgloss.NewStyle().Foreground(c).Bold(true).Render(r.Label)+
-				lipgloss.NewStyle().Foreground(th.Text).Render(fmt.Sprintf(" %.2fW", r.Watts())))
+				lipgloss.NewStyle().Foreground(th.Text).Render(railInlineVal(r)))
 		}
 		line := wrapStyled(items, "  ", 2, w-ansi.StringWidth(icon), 1)
 		if len(line) == 0 {
@@ -2283,9 +2274,19 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 			}
 			r := rails[idx]
 			c := railColors[idx%len(railColors)]
+			valW := 6
+			valStr := fmt.Sprintf("%.2fW", r.Watts())
+			barThreshold := 30
+			barExtra := 15
+			if m.showRailVA {
+				valW = 12
+				valStr = fmt.Sprintf("%.2fV %.2fA", r.Volts, r.Amps)
+				barThreshold = 36
+				barExtra = 21
+			}
 			barW := 0
-			if colW >= 30 {
-				barW = colW - 15
+			if colW >= barThreshold {
+				barW = colW - barExtra
 				if barW > 8 {
 					barW = 8
 				}
@@ -2293,9 +2294,9 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 					barW = 0
 				}
 			}
-			labelW := colW - 6
+			labelW := colW - valW
 			if barW > 0 {
-				labelW = colW - 7 - barW
+				labelW = colW - valW - 1 - barW
 			}
 			if labelW < 3 {
 				labelW = 3
@@ -2303,12 +2304,12 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 			lbl := lipgloss.NewStyle().Foreground(c).Bold(true).Render(r.Label) +
 				lipgloss.NewStyle().Foreground(th.Muted).Render(" "+r.Name)
 			lbl = fitLine(truncateWidth(lbl, labelW), labelW)
-			watts := lipgloss.NewStyle().Foreground(th.Text).Bold(true).Width(6).Align(lipgloss.Right).
-				Render(fmt.Sprintf("%.2fW", r.Watts()))
+			val := lipgloss.NewStyle().Foreground(th.Text).Bold(true).Width(valW).Align(lipgloss.Right).
+				Render(valStr)
 			if barW > 0 {
-				return lbl + watts + " " + renderThinBar(barW, shareOf(r), c, th.Border)
+				return lbl + val + " " + renderThinBar(barW, shareOf(r), c, th.Border)
 			}
-			return lbl + watts
+			return lbl + val
 		}
 
 		var grid []string
@@ -2323,9 +2324,14 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 	}
 
 	full := w >= 44
+	showBoth := full && w >= 60
 	labelW := 23
 	if !full {
-		labelW = w - 10
+		reserved := 10
+		if m.showRailVA {
+			reserved = 14
+		}
+		labelW = w - reserved
 		if labelW > 23 {
 			labelW = 23
 		}
@@ -2337,10 +2343,16 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 	showShare := full
 	showBar := full || w >= 26
 	var barW int
-	if full {
+	if showBoth {
+		barW = w - labelW - 30
+	} else if full {
 		barW = w - labelW - 16
 	} else if showBar {
-		barW = w - labelW - 9
+		if m.showRailVA {
+			barW = w - labelW - 15
+		} else {
+			barW = w - labelW - 9
+		}
 	}
 	if showBar && barW < 2 {
 		showBar = false
@@ -2362,7 +2374,15 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 
 	var rows []string
 	if headerRows > 0 {
-		hdr := fmt.Sprintf("%-*s %6s %6s  %s", labelW, "SUBSYSTEM (RAIL)", "WATTS", "SHARE", "LOAD")
+		var hdr string
+		switch {
+		case showBoth:
+			hdr = fmt.Sprintf("%-*s %6s %6s %6s %6s  %s", labelW, "SUBSYSTEM (RAIL)", "WATTS", "SHARE", "VOLTS", "AMPS", "LOAD")
+		case m.showRailVA:
+			hdr = fmt.Sprintf("%-*s %6s %6s  %s", labelW, "SUBSYSTEM (RAIL)", "VOLTS", "AMPS", "LOAD")
+		default:
+			hdr = fmt.Sprintf("%-*s %6s %6s  %s", labelW, "SUBSYSTEM (RAIL)", "WATTS", "SHARE", "LOAD")
+		}
 		rows = append(rows, lipgloss.NewStyle().Foreground(th.Muted).Bold(true).
 			Render(truncateWidth(hdr, w)))
 	}
@@ -2373,11 +2393,30 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 			lipgloss.NewStyle().Foreground(th.Muted).Render(" "+r.Name)
 		label = fitLine(truncateWidth(label, labelW), labelW)
 
-		row := label + " " + lipgloss.NewStyle().Foreground(th.Text).Bold(true).
-			Width(6).Align(lipgloss.Right).Render(fmt.Sprintf("%.2fW", r.Watts()))
-		if showShare {
-			row += " " + lipgloss.NewStyle().Foreground(th.Muted).Width(6).Align(lipgloss.Right).
-				Render(fmt.Sprintf("%.1f%%", shareOf(r)*100))
+		var row string
+		switch {
+		case showBoth:
+			row = label + " " +
+				lipgloss.NewStyle().Foreground(th.Text).Bold(true).Width(6).Align(lipgloss.Right).Render(fmt.Sprintf("%.2fW", r.Watts())) + " " +
+				lipgloss.NewStyle().Foreground(th.Muted).Width(6).Align(lipgloss.Right).Render(fmt.Sprintf("%.1f%%", shareOf(r)*100)) + " " +
+				lipgloss.NewStyle().Foreground(th.Cyan).Width(6).Align(lipgloss.Right).Render(fmt.Sprintf("%.2fV", r.Volts)) + " " +
+				lipgloss.NewStyle().Foreground(th.Yellow).Width(6).Align(lipgloss.Right).Render(fmt.Sprintf("%.2fA", r.Amps))
+		case m.showRailVA:
+			if full {
+				row = label + " " +
+					lipgloss.NewStyle().Foreground(th.Cyan).Bold(true).Width(6).Align(lipgloss.Right).Render(fmt.Sprintf("%.2fV", r.Volts)) + " " +
+					lipgloss.NewStyle().Foreground(th.Yellow).Bold(true).Width(6).Align(lipgloss.Right).Render(fmt.Sprintf("%.2fA", r.Amps))
+			} else {
+				row = label + " " +
+					lipgloss.NewStyle().Foreground(th.Text).Bold(true).Width(12).Align(lipgloss.Right).Render(fmt.Sprintf("%.2fV %.2fA", r.Volts, r.Amps))
+			}
+		default:
+			row = label + " " + lipgloss.NewStyle().Foreground(th.Text).Bold(true).
+				Width(6).Align(lipgloss.Right).Render(fmt.Sprintf("%.2fW", r.Watts()))
+			if showShare {
+				row += " " + lipgloss.NewStyle().Foreground(th.Muted).Width(6).Align(lipgloss.Right).
+					Render(fmt.Sprintf("%.1f%%", shareOf(r)*100))
+			}
 		}
 		if showBar {
 			row += "  " + renderThinBar(barW, shareOf(r), c, th.Border)
@@ -2422,13 +2461,17 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 
 // --- Footer ---
 
-func renderFooter(w int, sortByWatts bool, th Theme) string {
+func renderFooter(w int, sortByWatts, showRailVA bool, th Theme) string {
 	if w <= 0 {
 		return ""
 	}
 	sortLabel := "Name"
 	if sortByWatts {
 		sortLabel = "Watts"
+	}
+	railLabel := "V/A"
+	if showRailVA {
+		railLabel = "Watts"
 	}
 	pill := func(k, desc string, c lipgloss.Color) string {
 		return lipgloss.NewStyle().Background(c).Foreground(th.Bg).Bold(true).Render(" "+k+" ") +
@@ -2440,6 +2483,7 @@ func renderFooter(w int, sortByWatts bool, th Theme) string {
 		pill("+/-", "PWM", th.Peach) +
 		pill("T", "Theme", th.Accent) +
 		pill("S", "Sort: "+sortLabel, th.Primary) +
+		pill("V", "Rails: "+railLabel, th.Cyan) +
 		pill("R", "Reset", th.Cyan) +
 		pill("P", "Pause", th.Yellow)
 	if ansi.StringWidth(full) <= w {
@@ -2451,6 +2495,7 @@ func renderFooter(w int, sortByWatts bool, th Theme) string {
 		pill("+/-", "pwm", th.Peach) +
 		pill("T", "theme", th.Accent) +
 		pill("S", "sort", th.Primary) +
+		pill("V", "V/A", th.Cyan) +
 		pill("R", "reset", th.Cyan) +
 		pill("P", "pause", th.Yellow)
 	if ansi.StringWidth(compact) <= w {
@@ -2459,6 +2504,7 @@ func renderFooter(w int, sortByWatts bool, th Theme) string {
 
 	tiny := pill("Q", "quit", th.Red) +
 		pill("M", "Fan Mode", th.Green) +
+		pill("V", "V/A", th.Cyan) +
 		pill("T", "theme", th.Accent) +
 		pill("P", "pause", th.Yellow)
 	if ansi.StringWidth(tiny) <= w {
@@ -2566,26 +2612,45 @@ func decodeHealth(flags uint64, th Theme) (string, lipgloss.Color) {
 	if flags == 0 {
 		return "✔ HEALTHY", th.Green
 	}
-	var issues []string
-	if flags&0x1 != 0 {
-		issues = append(issues, "UNDERVOLT")
+	flagLabels := []struct {
+		mask  uint64
+		label string
+		past  string
+	}{
+		{0x1, "UNDERVOLT", "PAST UNDERVOLT"},
+		{0x2, "FREQ CAPPED", "PAST FREQ CAP"},
+		{0x4, "THROTTLED", "PAST THROTTLED"},
+		{0x8, "SOFT TEMP", "PAST SOFT TEMP"},
 	}
-	if flags&0x2 != 0 {
-		issues = append(issues, "FREQ CAPPED")
-	}
-	if flags&0x4 != 0 {
-		issues = append(issues, "THROTTLED")
-	}
-	if flags&0x8 != 0 {
-		issues = append(issues, "SOFT TEMP")
-	}
-	if len(issues) > 0 {
-		if flags&0xFFFF0000 != 0 {
-			issues = append(issues, fmt.Sprintf("HIST 0x%x", flags>>16))
+
+	var active, past []string
+	for _, f := range flagLabels {
+		if flags&f.mask != 0 {
+			active = append(active, f.label)
+		} else if (flags>>16)&f.mask != 0 {
+			past = append(past, f.past)
 		}
+	}
+
+	if len(active) > 0 {
+		issues := append(active, past...)
 		return "⚠ " + strings.Join(issues, " | "), th.Red
 	}
-	return fmt.Sprintf("PAST EVENT (0x%x)", flags), th.Yellow
+	if len(past) > 0 {
+		return strings.Join(past, " | "), th.Yellow
+	}
+	return "PAST EVENT", th.Yellow
+}
+
+// renderHealth formats the decoded health status with the raw hex bitmask
+// appended in muted secondary text whenever a non-normal state is present.
+func renderHealth(flags uint64, th Theme) string {
+	text, color := decodeHealth(flags, th)
+	out := lipgloss.NewStyle().Foreground(color).Bold(true).Render(text)
+	if flags != 0 {
+		out += lipgloss.NewStyle().Foreground(th.Muted).Render(fmt.Sprintf(" (0x%x)", flags))
+	}
+	return out
 }
 
 func main() {

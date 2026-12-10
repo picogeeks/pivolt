@@ -358,20 +358,48 @@ func TestDecodeHealth(t *testing.T) {
 	if !strings.Contains(s, "HEALTHY") || c != th.Green {
 		t.Errorf("0: got (%q, %v)", s, c)
 	}
+	if rendered := ansi.Strip(renderHealth(0, th)); strings.Contains(rendered, "0x") {
+		t.Errorf("0: did not expect hex suffix in healthy state, got %q", rendered)
+	}
 
 	s, c = decodeHealth(0x1|0x8, th)
 	if !strings.Contains(s, "UNDERVOLT") || !strings.Contains(s, "SOFT TEMP") || c != th.Red {
 		t.Errorf("0x9: got (%q, %v)", s, c)
 	}
+	if rendered := ansi.Strip(renderHealth(0x1|0x8, th)); !strings.Contains(rendered, "(0x9)") {
+		t.Errorf("0x9: expected (0x9) suffix, got %q", rendered)
+	}
 
 	s, c = decodeHealth(0x4|0x40000, th)
-	if !strings.Contains(s, "THROTTLED") || !strings.Contains(s, "HIST 0x4") || c != th.Red {
+	if !strings.Contains(s, "THROTTLED") || strings.Contains(s, "PAST THROTTLED") || c != th.Red {
 		t.Errorf("0x40004: got (%q, %v)", s, c)
+	}
+	if rendered := ansi.Strip(renderHealth(0x4|0x40000, th)); !strings.Contains(rendered, "(0x40004)") {
+		t.Errorf("0x40004: expected (0x40004) suffix, got %q", rendered)
+	}
+
+	s, c = decodeHealth(0x4|0x10000, th)
+	if !strings.Contains(s, "THROTTLED") || !strings.Contains(s, "PAST UNDERVOLT") || c != th.Red {
+		t.Errorf("0x10004: got (%q, %v)", s, c)
+	}
+	if rendered := ansi.Strip(renderHealth(0x4|0x10000, th)); !strings.Contains(rendered, "(0x10004)") {
+		t.Errorf("0x10004: expected (0x10004) suffix, got %q", rendered)
 	}
 
 	s, c = decodeHealth(0x50000, th)
-	if !strings.Contains(s, "PAST EVENT (0x50000)") || c != th.Yellow {
+	if !strings.Contains(s, "PAST UNDERVOLT") || !strings.Contains(s, "PAST THROTTLED") || c != th.Yellow {
 		t.Errorf("0x50000: got (%q, %v)", s, c)
+	}
+	if rendered := ansi.Strip(renderHealth(0x50000, th)); !strings.Contains(rendered, "(0x50000)") {
+		t.Errorf("0x50000: expected (0x50000) suffix, got %q", rendered)
+	}
+
+	s, c = decodeHealth(0x100000, th)
+	if s != "PAST EVENT" || c != th.Yellow {
+		t.Errorf("0x100000: got (%q, %v)", s, c)
+	}
+	if rendered := ansi.Strip(renderHealth(0x100000, th)); !strings.Contains(rendered, "(0x100000)") {
+		t.Errorf("0x100000: expected (0x100000) suffix, got %q", rendered)
 	}
 }
 
@@ -647,5 +675,39 @@ func TestRestoreAutoWhenStartedInManualMode(t *testing.T) {
 	eb, _ := os.ReadFile(enablePath)
 	if strings.TrimSpace(string(eb)) != "2" {
 		t.Errorf("pwm1_enable = %q, want \"2\"", strings.TrimSpace(string(eb)))
+	}
+}
+
+func TestRailVoltsAmpsToggleAndWideBoth(t *testing.T) {
+	// 1. Toggle [V] on 80x24 (2-col grid) and 120x40 (single-col)
+	for _, sz := range [][2]int{{80, 24}, {120, 40}} {
+		m := demoModel(sz[0], sz[1])
+		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+		m = next.(model)
+		if !m.showRailVA {
+			t.Fatalf("%dx%d: expected showRailVA=true after pressing v", sz[0], sz[1])
+		}
+		out := m.View()
+		lines := strings.Split(out, "\n")
+		if len(lines) != sz[1] {
+			t.Fatalf("%dx%d V/A view lines = %d, want %d", sz[0], sz[1], len(lines), sz[1])
+		}
+		for i, line := range lines {
+			if w := ansi.StringWidth(line); w != sz[0] {
+				t.Fatalf("%dx%d V/A line %d width = %d, want %d", sz[0], sz[1], i+1, w, sz[0])
+			}
+		}
+		plain := ansi.Strip(out)
+		if !strings.Contains(plain, "V ") || !strings.Contains(plain, "A ") {
+			t.Errorf("%dx%d: expected V and A readings in V/A mode", sz[0], sz[1])
+		}
+	}
+
+	// 2. Wide terminal (160x50) automatically shows WATTS, SHARE, VOLTS, and AMPS
+	wide := ansi.Strip(demoModel(160, 50).View())
+	for _, col := range []string{"WATTS", "SHARE", "VOLTS", "AMPS"} {
+		if !strings.Contains(wide, col) {
+			t.Errorf("160x50 wide view missing %q column header", col)
+		}
 	}
 }
