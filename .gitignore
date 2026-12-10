@@ -1,0 +1,56 @@
+# Compiled binaries and build output
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+/dist/
+/build/
+# Replace 'your-app-name' with your actual binary name if built in the root
+# your-app-name
+
+# Cross-compiled release artifacts (e.g., GoReleaser)
+*.tar.gz
+*.zip
+
+# Test binaries and coverage reports
+*.test
+*.out
+coverage.html
+coverage.txt
+coverage.xml
+*.coverprofile
+profile.cov
+
+# Go workspace files (remove if intentionally committing workspace)
+go.work
+go.work.sum
+
+# TUI-specific debugging & runtime artifacts
+# TUI apps hijack stdout/stderr, so debug logs are usually written to local files
+*.log
+debug.log
+trace.out
+cpu.prof
+mem.prof
+
+# Terminal demo recordings (e.g., VHS, asciinema)
+*.cast
+
+# Environment & local configuration
+.env
+.env.local
+*.local.toml
+*.local.yaml
+*.local.json
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+

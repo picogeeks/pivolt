@@ -1,0 +1,2342 @@
+package main
+
+import (
+	"bytes"
+	"flag"
+	"fmt"
+	"math"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+)
+
+const appVersion = "v0.1.0"
+
+// --- Color Themes ---
+
+type Theme struct {
+	Name    string
+	Bg      lipgloss.Color
+	Surface lipgloss.Color
+	Border  lipgloss.Color
+	Text    lipgloss.Color
+	Muted   lipgloss.Color
+	Primary lipgloss.Color
+	Accent  lipgloss.Color
+	Cyan    lipgloss.Color
+	Green   lipgloss.Color
+	Yellow  lipgloss.Color
+	Peach   lipgloss.Color
+	Red     lipgloss.Color
+}
+
+var themes = []Theme{
+	{
+		Name:    "Tokyo Night",
+		Bg:      lipgloss.Color("#1a1b26"),
+		Surface: lipgloss.Color("#24283b"),
+		Border:  lipgloss.Color("#414868"),
+		Text:    lipgloss.Color("#c0caf5"),
+		Muted:   lipgloss.Color("#565f89"),
+		Primary: lipgloss.Color("#7aa2f7"),
+		Accent:  lipgloss.Color("#bb9af7"),
+		Cyan:    lipgloss.Color("#7dcfff"),
+		Green:   lipgloss.Color("#9ece6a"),
+		Yellow:  lipgloss.Color("#e0af68"),
+		Peach:   lipgloss.Color("#ff9e64"),
+		Red:     lipgloss.Color("#f7768e"),
+	},
+	{
+		Name:    "Catppuccin Mocha",
+		Bg:      lipgloss.Color("#1e1e2e"),
+		Surface: lipgloss.Color("#313244"),
+		Border:  lipgloss.Color("#45475a"),
+		Text:    lipgloss.Color("#cdd6f4"),
+		Muted:   lipgloss.Color("#6c7086"),
+		Primary: lipgloss.Color("#89b4fa"),
+		Accent:  lipgloss.Color("#cba6f7"),
+		Cyan:    lipgloss.Color("#94e2d5"),
+		Green:   lipgloss.Color("#a6e3a1"),
+		Yellow:  lipgloss.Color("#f9e2af"),
+		Peach:   lipgloss.Color("#fab387"),
+		Red:     lipgloss.Color("#f38ba8"),
+	},
+	{
+		Name:    "Raspberry Pi",
+		Bg:      lipgloss.Color("#191318"),
+		Surface: lipgloss.Color("#271d24"),
+		Border:  lipgloss.Color("#4d3344"),
+		Text:    lipgloss.Color("#f5e9f0"),
+		Muted:   lipgloss.Color("#8f7384"),
+		Primary: lipgloss.Color("#d62857"),
+		Accent:  lipgloss.Color("#ff6b95"),
+		Cyan:    lipgloss.Color("#56cfe1"),
+		Green:   lipgloss.Color("#6cc04a"),
+		Yellow:  lipgloss.Color("#ffd166"),
+		Peach:   lipgloss.Color("#f78c6b"),
+		Red:     lipgloss.Color("#ff4d6d"),
+	},
+	{
+		Name:    "Dracula",
+		Bg:      lipgloss.Color("#282a36"),
+		Surface: lipgloss.Color("#343746"),
+		Border:  lipgloss.Color("#6272a4"),
+		Text:    lipgloss.Color("#f8f8f2"),
+		Muted:   lipgloss.Color("#6272a4"),
+		Primary: lipgloss.Color("#bd93f9"),
+		Accent:  lipgloss.Color("#ff79c6"),
+		Cyan:    lipgloss.Color("#8be9fd"),
+		Green:   lipgloss.Color("#50fa7b"),
+		Yellow:  lipgloss.Color("#f1fa8c"),
+		Peach:   lipgloss.Color("#ffb86c"),
+		Red:     lipgloss.Color("#ff5555"),
+	},
+	{
+		Name:    "Nord",
+		Bg:      lipgloss.Color("#2e3440"),
+		Surface: lipgloss.Color("#3b4252"),
+		Border:  lipgloss.Color("#4c566a"),
+		Text:    lipgloss.Color("#eceff4"),
+		Muted:   lipgloss.Color("#7b88a1"),
+		Primary: lipgloss.Color("#88c0d0"),
+		Accent:  lipgloss.Color("#b48ead"),
+		Cyan:    lipgloss.Color("#8fbcbb"),
+		Green:   lipgloss.Color("#a3be8c"),
+		Yellow:  lipgloss.Color("#ebcb8b"),
+		Peach:   lipgloss.Color("#d08770"),
+		Red:     lipgloss.Color("#bf616a"),
+	},
+	{
+		Name:    "Gruvbox Dark",
+		Bg:      lipgloss.Color("#282828"),
+		Surface: lipgloss.Color("#3c3836"),
+		Border:  lipgloss.Color("#504945"),
+		Text:    lipgloss.Color("#ebdbb2"),
+		Muted:   lipgloss.Color("#928374"),
+		Primary: lipgloss.Color("#83a598"),
+		Accent:  lipgloss.Color("#d3869b"),
+		Cyan:    lipgloss.Color("#8ec07c"),
+		Green:   lipgloss.Color("#b8bb26"),
+		Yellow:  lipgloss.Color("#fabd2f"),
+		Peach:   lipgloss.Color("#fe8019"),
+		Red:     lipgloss.Color("#fb4934"),
+	},
+}
+
+var railLabels = map[string]string{
+	"VDD_CORE":  "CPU & GPU",
+	"DDR_VDD2":  "LPDDR4X RAM",
+	"DDR_VDDQ":  "Memory I/O",
+	"3V3_SYS":   "3.3V System",
+	"1V8_SYS":   "1.8V System",
+	"1V1_SYS":   "1.1V Core",
+	"0V8_SW":    "0.8V Switcher",
+	"0V8_AON":   "0.8V Always-On",
+	"3V7_WL_SW": "Wi-Fi & BT",
+	"HDMI":      "HDMI Output",
+	"3V3_DAC":   "Analog DAC",
+	"3V3_ADC":   "Analog ADC",
+}
+
+// --- Telemetry & Curve Models ---
+
+type CurveStep struct {
+	MinTemp float64
+	Label   string
+	DutyPct int
+}
+
+type RailReading struct {
+	Name  string
+	Label string
+	Volts float64
+	Amps  float64
+}
+
+func (r RailReading) Watts() float64 {
+	return r.Volts * r.Amps
+}
+
+type TimedSample struct {
+	Timestamp time.Time
+	Watts     float64
+}
+
+type Snapshot struct {
+	Timestamp    time.Time
+	BoardModel   string
+	IsDemo       bool
+	Rails        []RailReading
+	Ext5V        float64
+	CPUTemp      float64
+	CPUTempOK    bool
+	PMICTemp     float64
+	PMICTempOK   bool
+	ThrottledRaw uint64
+	FanRPM       int
+	FanPWMPct    int
+	FanMode      string
+	CurveSteps   []CurveStep
+}
+
+func (s Snapshot) TotalWatts() float64 {
+	var total float64
+	for _, r := range s.Rails {
+		total += r.Watts()
+	}
+	return total
+}
+
+// --- Hardware Reader ---
+
+type HardwareReader struct {
+	mu             sync.Mutex
+	IsPi5          bool
+	BoardModel     string
+	DemoMode       bool
+	VcgencmdPath   string
+	FanPWMPath     string
+	FanRPMPath     string
+	CoolingDevPath string
+	FanMode        string
+	ManualPWMPct   int
+	fanTouched     bool
+	CurveSteps     []CurveStep
+	StartTime      time.Time
+}
+
+var (
+	adcRegex      = regexp.MustCompile(`^\s*([A-Z0-9_]+)_([AV])\s+(?:current|volt)\(\d+\)=([0-9.]+)[AV]`)
+	tempRegex     = regexp.MustCompile(`temp=([0-9.]+)`)
+	throttleRegex = regexp.MustCompile(`throttled=0x([0-9a-fA-F]+)`)
+)
+
+func detectPi5() (bool, string) {
+	modelBytes, err1 := os.ReadFile("/proc/device-tree/model")
+	compatBytes, err2 := os.ReadFile("/proc/device-tree/compatible")
+	if err1 != nil || err2 != nil {
+		return false, "Raspberry Pi 5 (Simulated)"
+	}
+	model := string(bytes.TrimRight(modelBytes, "\x00"))
+	compat := string(compatBytes)
+	isPi5 := strings.Contains(compat, "bcm2712") ||
+		strings.Contains(compat, "5-model-b") ||
+		strings.Contains(compat, "raspberrypi,500")
+	return isPi5, model
+}
+
+func readPi5ThermalCurve() []CurveStep {
+	fallback := []CurveStep{
+		{MinTemp: 0, Label: "<50°C", DutyPct: 0},
+		{MinTemp: 50, Label: "50°C", DutyPct: 30},
+		{MinTemp: 60, Label: "60°C", DutyPct: 50},
+		{MinTemp: 67.5, Label: "67.5°C", DutyPct: 70},
+		{MinTemp: 75, Label: "75°C+", DutyPct: 100},
+	}
+
+	typeFiles, err := filepath.Glob("/sys/class/thermal/thermal_zone0/trip_point_*_type")
+	if err != nil || len(typeFiles) == 0 {
+		return fallback
+	}
+
+	var activeTrips []float64
+	for _, tf := range typeFiles {
+		tb, err := os.ReadFile(tf)
+		if err != nil || strings.TrimSpace(string(tb)) != "active" {
+			continue
+		}
+		tempFile := strings.TrimSuffix(tf, "_type") + "_temp"
+		valBytes, err := os.ReadFile(tempFile)
+		if err != nil {
+			continue
+		}
+		milliC, err := strconv.Atoi(strings.TrimSpace(string(valBytes)))
+		if err == nil && milliC > 0 && milliC < 100000 {
+			activeTrips = append(activeTrips, float64(milliC)/1000.0)
+		}
+	}
+
+	if len(activeTrips) != 4 {
+		return fallback
+	}
+
+	sort.Float64s(activeTrips)
+	speeds := []int{30, 50, 70, 100}
+
+	formatDeg := func(v float64) string {
+		if v == math.Trunc(v) {
+			return fmt.Sprintf("%.0f°C", v)
+		}
+		return fmt.Sprintf("%.1f°C", v)
+	}
+
+	steps := []CurveStep{
+		{MinTemp: 0, Label: "<" + formatDeg(activeTrips[0]), DutyPct: 0},
+	}
+	for i, t := range activeTrips {
+		lbl := formatDeg(t)
+		if i == len(activeTrips)-1 {
+			lbl += "+"
+		}
+		steps = append(steps, CurveStep{
+			MinTemp: t,
+			Label:   lbl,
+			DutyPct: speeds[i],
+		})
+	}
+	return steps
+}
+
+func NewHardwareReader(forceDemo bool) *HardwareReader {
+	isPi5, model := detectPi5()
+	vcPath, _ := exec.LookPath("vcgencmd")
+	demo := forceDemo || !isPi5 || vcPath == ""
+
+	hr := &HardwareReader{
+		IsPi5:        isPi5,
+		BoardModel:   model,
+		DemoMode:     demo,
+		VcgencmdPath: vcPath,
+		FanMode:      "AUTO",
+		ManualPWMPct: 45,
+		CurveSteps:   readPi5ThermalCurve(),
+		StartTime:    time.Now(),
+	}
+
+	if isPi5 {
+		matches, _ := filepath.Glob("/sys/class/hwmon/hwmon*")
+		for _, dir := range matches {
+			nameBytes, err := os.ReadFile(filepath.Join(dir, "name"))
+			if err != nil {
+				continue
+			}
+			name := strings.TrimSpace(string(nameBytes))
+			if strings.Contains(name, "fan") || strings.Contains(name, "pwm") {
+				pwmFile := filepath.Join(dir, "pwm1")
+				rpmFile := filepath.Join(dir, "fan1_input")
+				hasPWM := false
+				if _, err := os.Stat(pwmFile); err == nil {
+					hr.FanPWMPath = pwmFile
+					hasPWM = true
+				}
+				if _, err := os.Stat(rpmFile); err == nil {
+					hr.FanRPMPath = rpmFile
+				}
+				if hasPWM || hr.FanRPMPath != "" {
+					break
+				}
+			}
+		}
+
+		cdevs, _ := filepath.Glob("/sys/class/thermal/cooling_device*")
+		for _, cdir := range cdevs {
+			tBytes, err := os.ReadFile(filepath.Join(cdir, "type"))
+			if err == nil && strings.Contains(strings.TrimSpace(string(tBytes)), "fan") {
+				hr.CoolingDevPath = cdir
+				break
+			}
+		}
+	}
+	return hr
+}
+
+// FanState returns the current fan mode and manual PWM percentage safely.
+func (hr *HardwareReader) FanState() (string, int) {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+	return hr.FanMode, hr.ManualPWMPct
+}
+
+// FanTouched reports whether manual fan control was ever activated.
+func (hr *HardwareReader) FanTouched() bool {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+	return hr.fanTouched
+}
+
+func (hr *HardwareReader) SetFan(mode string, pwmPct int) error {
+	if pwmPct < 0 {
+		pwmPct = 0
+	} else if pwmPct > 100 {
+		pwmPct = 100
+	}
+
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+
+	hr.FanMode = mode
+	hr.ManualPWMPct = pwmPct
+	if mode == "MANUAL" {
+		hr.fanTouched = true
+	}
+
+	if hr.DemoMode || hr.FanPWMPath == "" {
+		return nil
+	}
+
+	enablePath := filepath.Join(filepath.Dir(hr.FanPWMPath), "pwm1_enable")
+
+	if mode == "AUTO" {
+		_ = os.WriteFile(enablePath, []byte("1\n"), 0644)
+		_ = os.WriteFile(hr.FanPWMPath, []byte("0\n"), 0644)
+
+		if err := os.WriteFile(enablePath, []byte("2\n"), 0644); err != nil {
+			return err
+		}
+
+		if hr.CoolingDevPath != "" {
+			curStatePath := filepath.Join(hr.CoolingDevPath, "cur_state")
+			if b, err := os.ReadFile(curStatePath); err == nil {
+				_ = os.WriteFile(curStatePath, b, 0644)
+			}
+		}
+		return nil
+	}
+
+	if err := os.WriteFile(enablePath, []byte("1\n"), 0644); err != nil {
+		return err
+	}
+	raw255 := int(math.Round((float64(pwmPct) / 100.0) * 255.0))
+	return os.WriteFile(hr.FanPWMPath, []byte(fmt.Sprintf("%d\n", raw255)), 0644)
+}
+
+func (hr *HardwareReader) runVcgencmd(args ...string) (string, error) {
+	out, err := exec.Command(hr.VcgencmdPath, args...).Output()
+	return string(out), err
+}
+
+// parseADC parses `vcgencmd pmic_read_adc` output into rail readings and EXT5V voltage.
+func parseADC(adcOut string) ([]RailReading, float64) {
+	volts := make(map[string]float64)
+	amps := make(map[string]float64)
+
+	for _, line := range strings.Split(adcOut, "\n") {
+		m := adcRegex.FindStringSubmatch(line)
+		if len(m) != 4 {
+			continue
+		}
+		val, err := strconv.ParseFloat(m[3], 64)
+		if err != nil {
+			continue
+		}
+		if m[2] == "V" {
+			volts[m[1]] = val
+		} else {
+			amps[m[1]] = val
+		}
+	}
+
+	var rails []RailReading
+	for name, v := range volts {
+		if a, ok := amps[name]; ok {
+			lbl, exists := railLabels[name]
+			if !exists {
+				lbl = name
+			}
+			rails = append(rails, RailReading{Name: name, Label: lbl, Volts: v, Amps: a})
+		}
+	}
+	return rails, volts["EXT5V"]
+}
+
+func (hr *HardwareReader) Read() (Snapshot, error) {
+	fanMode, manualPWM := hr.FanState()
+
+	if hr.DemoMode {
+		return hr.readSimulated(fanMode, manualPWM), nil
+	}
+
+	adcOut, err := hr.runVcgencmd("pmic_read_adc")
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("vcgencmd pmic_read_adc failed: %w", err)
+	}
+
+	rails, ext5V := parseADC(adcOut)
+
+	cpuTemp, cpuTempOK := parseTemp(hr.runVcgencmd("measure_temp"))
+	pmicTemp, pmicTempOK := parseTemp(hr.runVcgencmd("measure_temp", "pmic"))
+
+	var throttled uint64
+	if tOut, err := hr.runVcgencmd("get_throttled"); err == nil {
+		if tm := throttleRegex.FindStringSubmatch(tOut); len(tm) == 2 {
+			throttled, _ = strconv.ParseUint(tm[1], 16, 64)
+		}
+	}
+
+	fanRPM := 0
+	if hr.FanRPMPath != "" {
+		if b, err := os.ReadFile(hr.FanRPMPath); err == nil {
+			fanRPM, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		}
+	}
+
+	fanPWMPct := 0
+	if fanMode == "MANUAL" {
+		fanPWMPct = manualPWM
+	} else if hr.FanPWMPath != "" {
+		if b, err := os.ReadFile(hr.FanPWMPath); err == nil {
+			if raw, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+				fanPWMPct = int(math.Round((float64(raw) / 255.0) * 100.0))
+			}
+		}
+	}
+
+	return Snapshot{
+		Timestamp:    time.Now(),
+		BoardModel:   hr.BoardModel,
+		IsDemo:       false,
+		Rails:        rails,
+		Ext5V:        ext5V,
+		CPUTemp:      cpuTemp,
+		CPUTempOK:    cpuTempOK,
+		PMICTemp:     pmicTemp,
+		PMICTempOK:   pmicTempOK,
+		ThrottledRaw: throttled,
+		FanRPM:       fanRPM,
+		FanPWMPct:    fanPWMPct,
+		FanMode:      fanMode,
+		CurveSteps:   hr.CurveSteps,
+	}, nil
+}
+
+func parseTemp(out string, err error) (float64, bool) {
+	if err != nil {
+		return 0, false
+	}
+	if m := tempRegex.FindStringSubmatch(out); len(m) == 2 {
+		v, err := strconv.ParseFloat(m[1], 64)
+		if err == nil {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func (hr *HardwareReader) readSimulated(fanMode string, manualPWM int) Snapshot {
+	t := time.Since(hr.StartTime).Seconds()
+	load := 0.34 + 0.32*math.Sin(t*0.4) + 0.16*math.Sin(t*1.6) + (rand.Float64()-0.5)*0.06
+	load = math.Max(0.05, math.Min(1.0, load))
+
+	cpuTemp := 43.0 + 27.0*load
+	fanPWM := manualPWM
+	if fanMode == "AUTO" {
+		for _, step := range hr.CurveSteps {
+			if cpuTemp >= step.MinTemp {
+				fanPWM = step.DutyPct
+			}
+		}
+	}
+	fanRPM := 0
+	if fanPWM > 0 {
+		fanRPM = int(float64(fanPWM)*44.0) + rand.Intn(40) - 20
+	}
+
+	specs := []struct {
+		name string
+		v, a float64
+	}{
+		{"VDD_CORE", 0.72 + 0.16*load, 0.85 + 5.10*load},
+		{"DDR_VDD2", 1.10, 0.36 + 0.62*load},
+		{"3V3_SYS", 3.31, 0.22 + 0.18*load},
+		{"1V1_SYS", 1.10, 0.33 + 0.26*load},
+		{"0V8_SW", 0.80, 0.39 + 0.31*load},
+		{"1V8_SYS", 1.80, 0.17 + 0.09*load},
+		{"3V7_WL_SW", 3.70, 0.05 + 0.14*math.Abs(math.Sin(t*0.85))},
+		{"DDR_VDDQ", 0.60, 0.07 + 0.11*load},
+		{"HDMI", 5.01, 0.035},
+		{"0V8_AON", 0.80, 0.012},
+		{"3V3_ADC", 3.30, 0.002},
+		{"3V3_DAC", 3.30, 0.001},
+	}
+
+	rails := make([]RailReading, 0, len(specs))
+	for _, sp := range specs {
+		rails = append(rails, RailReading{
+			Name:  sp.name,
+			Label: railLabels[sp.name],
+			Volts: sp.v + (rand.Float64()-0.5)*0.004,
+			Amps:  math.Max(0, sp.a+(rand.Float64()-0.5)*0.01),
+		})
+	}
+
+	return Snapshot{
+		Timestamp:    time.Now(),
+		BoardModel:   hr.BoardModel,
+		IsDemo:       true,
+		Rails:        rails,
+		Ext5V:        5.12 - 0.14*load + (rand.Float64()-0.5)*0.01,
+		CPUTemp:      cpuTemp,
+		CPUTempOK:    true,
+		PMICTemp:     40.0 + 15.0*load,
+		PMICTempOK:   true,
+		ThrottledRaw: 0,
+		FanRPM:       fanRPM,
+		FanPWMPct:    fanPWM,
+		FanMode:      fanMode,
+		CurveSteps:   hr.CurveSteps,
+	}
+}
+
+// --- Bubble Tea Application ---
+
+type tickMsg time.Time
+
+type snapMsg struct {
+	snap Snapshot
+	err  error
+}
+
+type fanSetMsg struct {
+	mode   string
+	pwmPct int
+	err    error
+}
+
+type model struct {
+	reader         *HardwareReader
+	interval       time.Duration
+	snap           Snapshot
+	hasSnap        bool
+	reading        bool
+	err            error
+	fanErr         string
+	samples60s     []TimedSample
+	sessionPeakW   float64
+	sessionSumW    float64
+	sessionSamples int
+	sessionEnergyW float64
+	sessionStart   time.Time
+	sortByWatts    bool
+	paused         bool
+	themeIdx       int
+	themeToastExp  time.Time
+	tickCount      int
+	width          int
+	height         int
+}
+
+func tickCmd(d time.Duration) tea.Cmd {
+	return tea.Tick(d, func(t time.Time) tea.Msg {
+		return tickMsg(t)
+	})
+}
+
+func readSnapCmd(r *HardwareReader) tea.Cmd {
+	return func() tea.Msg {
+		snap, err := r.Read()
+		return snapMsg{snap: snap, err: err}
+	}
+}
+
+func setFanCmd(r *HardwareReader, mode string, pwmPct int) tea.Cmd {
+	return func() tea.Msg {
+		err := r.SetFan(mode, pwmPct)
+		return fanSetMsg{mode: mode, pwmPct: pwmPct, err: err}
+	}
+}
+
+func (m model) Init() tea.Cmd {
+	return tea.Batch(readSnapCmd(m.reader), tickCmd(m.interval))
+}
+
+func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		return m, nil
+
+	case tickMsg:
+		m.tickCount++
+		if !m.paused && !m.reading && m.reader != nil {
+			m.reading = true
+			return m, tea.Batch(readSnapCmd(m.reader), tickCmd(m.interval))
+		}
+		return m, tickCmd(m.interval)
+
+	case snapMsg:
+		m.reading = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		m.err = nil
+		newSnap := msg.snap
+		w := newSnap.TotalWatts()
+		if m.hasSnap {
+			dtHours := newSnap.Timestamp.Sub(m.snap.Timestamp).Hours()
+			if dtHours > 0 && dtHours < 1 {
+				m.sessionEnergyW += w * dtHours
+			}
+		}
+		m.snap = newSnap
+		m.hasSnap = true
+
+		m.samples60s = append(m.samples60s, TimedSample{
+			Timestamp: newSnap.Timestamp,
+			Watts:     w,
+		})
+		cutoff := newSnap.Timestamp.Add(-60 * time.Second)
+		trimIdx := 0
+		for trimIdx < len(m.samples60s) && m.samples60s[trimIdx].Timestamp.Before(cutoff) {
+			trimIdx++
+		}
+		if trimIdx > 0 {
+			m.samples60s = m.samples60s[trimIdx:]
+		}
+
+		if w > m.sessionPeakW {
+			m.sessionPeakW = w
+		}
+		m.sessionSumW += w
+		m.sessionSamples++
+		return m, nil
+
+	case fanSetMsg:
+		if msg.err != nil {
+			m.fanErr = "Fan write denied (run with sudo)"
+		} else {
+			m.fanErr = ""
+			m.snap.FanMode = msg.mode
+			if msg.mode == "MANUAL" {
+				m.snap.FanPWMPct = msg.pwmPct
+			}
+		}
+		return m, nil
+
+	case tea.KeyMsg:
+		switch strings.ToLower(msg.String()) {
+		case "q", "ctrl+c":
+			return m, tea.Quit
+		case "p":
+			m.paused = !m.paused
+		case "s":
+			m.sortByWatts = !m.sortByWatts
+		case "t":
+			m.themeIdx = (m.themeIdx + 1) % len(themes)
+			m.themeToastExp = time.Now().Add(2500 * time.Millisecond)
+		case "r":
+			m.sessionPeakW = 0
+			m.sessionSumW = 0
+			m.sessionSamples = 0
+			m.sessionEnergyW = 0
+			m.samples60s = nil
+			m.sessionStart = time.Now()
+		case "m":
+			fanMode, manualPWM := m.reader.FanState()
+			nextMode := "MANUAL"
+			if fanMode == "MANUAL" {
+				nextMode = "AUTO"
+			}
+			m.fanErr = ""
+			return m, setFanCmd(m.reader, nextMode, manualPWM)
+		case "+", "=":
+			fanMode, manualPWM := m.reader.FanState()
+			if fanMode != "MANUAL" {
+				m.fanErr = "Switch to MANUAL [M] to adjust PWM"
+				return m, nil
+			}
+			return m, setFanCmd(m.reader, "MANUAL", manualPWM+5)
+		case "-", "_":
+			fanMode, manualPWM := m.reader.FanState()
+			if fanMode != "MANUAL" {
+				m.fanErr = "Switch to MANUAL [M] to adjust PWM"
+				return m, nil
+			}
+			return m, setFanCmd(m.reader, "MANUAL", manualPWM-5)
+		}
+	}
+	return m, nil
+}
+
+func (m model) calc60sStats() (peak, avg, energyWh float64, history []float64) {
+	if len(m.samples60s) == 0 {
+		return 0, 0, 0, nil
+	}
+	var sum float64
+	peak = m.samples60s[0].Watts
+	history = make([]float64, len(m.samples60s))
+
+	for i, s := range m.samples60s {
+		history[i] = s.Watts
+		sum += s.Watts
+		if s.Watts > peak {
+			peak = s.Watts
+		}
+		if i > 0 {
+			dtHours := s.Timestamp.Sub(m.samples60s[i-1].Timestamp).Hours()
+			if dtHours > 0 && dtHours < 1 {
+				energyWh += s.Watts * dtHours
+			}
+		}
+	}
+	avg = sum / float64(len(m.samples60s))
+	return peak, avg, energyWh, history
+}
+
+// --- Responsive Layout ---
+
+const (
+	// Matches btop's default minimum terminal size (80x24).
+	minDashboardW = 80
+	minDashboardH = 24
+)
+
+func (m model) View() string {
+	th := themes[m.themeIdx]
+
+	W, H := m.width, m.height
+	if W <= 0 || H <= 0 {
+		W, H = 116, 26
+	}
+
+	if W < minDashboardW || H < minDashboardH {
+		return renderSizeNotice(W, H, minDashboardW, minDashboardH, th)
+	}
+	if m.err != nil {
+		return renderNotice(W, H,
+			fmt.Sprintf("Telemetry Error: %v\nEnsure vcgencmd is installed and user is in the 'video' group.\nPress [Q] to quit.", m.err),
+			th.Red)
+	}
+	if !m.hasSnap {
+		return renderNotice(W, H, "Initializing PiVOLT telemetry...", th.Cyan)
+	}
+
+	if W >= 100 {
+		return m.viewWide(W, H, th)
+	}
+	return m.viewStacked(W, H, th)
+}
+
+func (m model) viewWide(W, H int, th Theme) string {
+	usableW, usableH := W-4, H-2
+	topMin, bottomMin := 5, 7
+
+	// The big wordmark needs a little more height when the vitals have to sit
+	// underneath it instead of beside it.
+	logoRows, logoW := buildLogoRows(m.tickCount, th)
+	brandW := logoW
+	metaW := ansi.StringWidth(m.metaLine(th))
+	badgeW := 0
+	if badges := m.badgePills(th); len(badges) > 0 {
+		badgeW = ansi.StringWidth(strings.Join(badges, " "))
+	}
+	combinedW := metaW
+	if badgeW > 0 {
+		if combinedW > 0 {
+			combinedW += 2 + badgeW
+		} else {
+			combinedW = badgeW
+		}
+	}
+	if combinedW > brandW {
+		brandW = combinedW
+	}
+	topWant := 6
+	sideWant := len(logoRows) + 3
+	if sideWant < 7 {
+		sideWant = 7
+	}
+	if width := usableW * 55 / 100; width-4 >= brandW+3+18 {
+		topWant = sideWant
+	} else if width-4 >= logoW {
+		topWant = len(logoRows) + 4
+	}
+
+	// Leave a blank row between the dashboard body and the keybind footer
+	// whenever the panels still fit at their minimum heights.
+	gap := 0
+	if usableH-2 >= topMin+bottomMin {
+		gap = 1
+	}
+	avail := usableH - 1 - gap
+
+	top := avail - bottomMin
+	if top > topWant {
+		top = topWant
+	}
+	if top < topMin {
+		top = topMin
+	}
+	bottom := avail - top
+
+	leftW := usableW * 55 / 100
+	if leftW < 46 {
+		leftW = 46
+	}
+	if leftW > usableW-41 {
+		leftW = usableW - 41
+	}
+	rightW := usableW - leftW - 1
+
+	header := panel(m.headerContent(leftW-4, top-2, th), leftW, top, th.Border)
+	fan := panel(m.fanContent(rightW-4, top-2, th), rightW, top, th.Cyan)
+	power := panel(m.powerContent(leftW-4, bottom-2, th), leftW, bottom, th.Accent)
+	rails := panel(m.renderRailsContent(rightW-4, bottom-2, th), rightW, bottom, th.Primary)
+	footer := renderFooter(usableW, m.sortByWatts, th)
+
+	topRow := lipgloss.JoinHorizontal(lipgloss.Top, header, " ", fan)
+	bottomRow := lipgloss.JoinHorizontal(lipgloss.Top, power, " ", rails)
+	blocks := []string{topRow, bottomRow}
+	if gap > 0 {
+		blocks = append(blocks, strings.Repeat(" ", usableW))
+	}
+	blocks = append(blocks, footer)
+	body := lipgloss.JoinVertical(lipgloss.Left, blocks...)
+
+	return panel(body, W, H, th.Border)
+}
+
+// stripTitleGap removes the blank spacer row that directly follows a panel's
+// title line, so compact layouts can spend that row on data instead.
+func stripTitleGap(s string) string {
+	lines := strings.Split(s, "\n")
+	if len(lines) > 1 && strings.TrimSpace(lines[1]) == "" {
+		out := make([]string, 0, len(lines)-1)
+		out = append(out, lines[0])
+		out = append(out, lines[2:]...)
+		return strings.Join(out, "\n")
+	}
+	return s
+}
+
+func (m model) viewStacked(W, H int, th Theme) string {
+	// Individual cells, stacked directly against each other: the gap between
+	// them is only the two adjacent borders, with no blank rows.
+	mins := []int{4, 6, 6, 6} // outer heights
+	sumMin := 0
+	for _, v := range mins {
+		sumMin += v
+	}
+
+	avail := H - 1 // reserve the footer row
+	gap := 0
+	if avail-sumMin >= 5 {
+		gap = 1
+		avail--
+	}
+
+	heights := distributeRows(avail,
+		mins,
+		[]int{4, 6, 10, 10},
+		[]float64{0.10, 0.15, 0.40, 0.35},
+	)
+
+	header := panel(m.headerContent(W-4, heights[0]-2, th), W, heights[0], th.Border)
+	// Dense stacked layout: drop the title spacer row and let the same panel use
+	// that row for telemetry instead (this is what gives the rails an extra row).
+	fan := panel(stripTitleGap(m.fanContent(W-4, heights[1]-1, th)), W, heights[1], th.Cyan)
+	power := panel(stripTitleGap(m.powerContent(W-4, heights[2]-1, th)), W, heights[2], th.Accent)
+	rails := panel(stripTitleGap(m.renderRailsContent(W-4, heights[3]-1, th)), W, heights[3], th.Primary)
+
+	// Keep the keybind row aligned with the panel content (border + padding).
+	footer := "  " + renderFooter(W-2, m.sortByWatts, th)
+
+	blocks := []string{header, fan, power, rails}
+	if gap > 0 {
+		blocks = append(blocks, strings.Repeat(" ", W))
+	}
+	blocks = append(blocks, footer)
+	body := lipgloss.JoinVertical(lipgloss.Left, blocks...)
+	return fitBlock(body, W, H)
+}
+
+// --- Fit & Budget Helpers ---
+
+func fitLine(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	s = truncateWidth(s, w)
+	if pad := w - ansi.StringWidth(s); pad > 0 {
+		s += strings.Repeat(" ", pad)
+	}
+	return s
+}
+
+func fitBlock(s string, w, h int) string {
+	if w <= 0 || h <= 0 {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	out := make([]string, h)
+	for i := 0; i < h; i++ {
+		if i < len(lines) {
+			out[i] = fitLine(lines[i], w)
+		} else {
+			out[i] = strings.Repeat(" ", w)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func truncateWidth(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if ansi.StringWidth(s) <= w {
+		return s
+	}
+	if w == 1 {
+		return "…"
+	}
+	return ansi.Truncate(s, w, "…")
+}
+
+func spreadLine(left, right string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	lw, rw := ansi.StringWidth(left), ansi.StringWidth(right)
+	if lw+rw+1 > w {
+		if rw > w/2 {
+			right = truncateWidth(right, w/2)
+			rw = ansi.StringWidth(right)
+		}
+		if lw+rw+1 > w {
+			left = truncateWidth(left, w-rw-1)
+			lw = ansi.StringWidth(left)
+		}
+	}
+	gap := w - lw - rw
+	if gap < 1 {
+		gap = 1
+	}
+	return left + strings.Repeat(" ", gap) + right
+}
+
+// distributeRows backfills each row budget to its minimum first, then grows
+// panels towards their wants in weighted order.
+func distributeRows(avail int, mins, wants []int, weights []float64) []int {
+	out := make([]int, len(mins))
+	total := 0
+	for i := range out {
+		out[i] = mins[i]
+		if out[i] < 1 {
+			out[i] = 1
+		}
+		total += out[i]
+	}
+	if avail < total {
+		deficit := total - avail
+		for deficit > 0 {
+			biggest := 0
+			for i := range out {
+				if out[i] > 1 && (out[biggest] <= 1 || out[i] > out[biggest]) {
+					biggest = i
+				}
+			}
+			if out[biggest] <= 1 {
+				break
+			}
+			out[biggest]--
+			deficit--
+		}
+		return out
+	}
+
+	left := avail - total
+	for left > 0 {
+		best := -1
+		bestScore := -1.0
+		for i := range out {
+			if out[i] >= wants[i] {
+				continue
+			}
+			score := float64(wants[i]-out[i]) * weights[i]
+			if score > bestScore {
+				bestScore = score
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		out[best]++
+		left--
+	}
+
+	// Every panel is at its wanted height but rows remain (very tall window):
+	// keep growing in weight order so the body still fills the terminal exactly.
+	if left > 0 {
+		order := make([]int, len(out))
+		for i := range order {
+			order[i] = i
+		}
+		sort.SliceStable(order, func(a, b int) bool {
+			return weights[order[a]] > weights[order[b]]
+		})
+		for k := 0; left > 0; k++ {
+			out[order[k%len(order)]]++
+			left--
+		}
+	}
+	return out
+}
+
+func panel(content string, outerW, outerH int, border lipgloss.Color) string {
+	if outerW <= 0 || outerH <= 0 {
+		return ""
+	}
+	if outerW < 4 || outerH < 2 {
+		return fitBlock(content, outerW, outerH)
+	}
+	innerW, innerH := outerW-4, outerH-2
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(border).
+		Padding(0, 1).
+		Width(innerW + 2).
+		Height(innerH).
+		Render(fitBlock(content, innerW, innerH))
+}
+
+func renderNotice(W, H int, msg string, fg lipgloss.Color) string {
+	if W < 1 {
+		W = 1
+	}
+	if H < 1 {
+		H = 1
+	}
+	body := lipgloss.NewStyle().
+		Foreground(fg).
+		Bold(true).
+		Align(lipgloss.Center).
+		Width(W).
+		Render(msg)
+	return lipgloss.Place(W, H, lipgloss.Center, lipgloss.Center, body)
+}
+
+// renderSizeNotice mirrors btop's "Terminal size too small" screen: a plain
+// background with the current size in red/green depending on which axis is
+// below the requirement, followed by the required size.
+func renderSizeNotice(W, H, minW, minH int, th Theme) string {
+	if W < 1 {
+		W = 1
+	}
+	if H < 1 {
+		H = 1
+	}
+
+	base := lipgloss.NewStyle().Background(th.Bg).Foreground(th.Text)
+	pad := lipgloss.NewStyle().Background(th.Bg)
+	val := func(v, min int) string {
+		c := th.Green
+		if v < min {
+			c = th.Red
+		}
+		return lipgloss.NewStyle().Background(th.Bg).Foreground(c).Bold(true).Render(strconv.Itoa(v))
+	}
+
+	lines := []string{
+		base.Bold(true).Render("Terminal size too small:"),
+		base.Render(" Width = ") + val(W, minW) + base.Render(" Height = ") + val(H, minH),
+		base.Render(""),
+		base.Render("Needed for current config:"),
+		base.Render(fmt.Sprintf("Width = %d Height = %d", minW, minH)),
+	}
+	for i, line := range lines {
+		lines[i] = truncateWidth(line, W)
+	}
+	if len(lines) > H {
+		lines = lines[:H]
+	}
+
+	blockW := 0
+	for _, line := range lines {
+		if w := ansi.StringWidth(line); w > blockW {
+			blockW = w
+		}
+	}
+	leftPad := (W - blockW) / 2
+	if leftPad < 0 {
+		leftPad = 0
+	}
+	topPad := (H - len(lines)) / 2
+	if topPad < 0 {
+		topPad = 0
+	}
+
+	blank := pad.Render(strings.Repeat(" ", W))
+	out := make([]string, 0, H)
+	for row := 0; row < H; row++ {
+		idx := row - topPad
+		if idx < 0 || idx >= len(lines) {
+			out = append(out, blank)
+			continue
+		}
+		line := lines[idx]
+		right := W - leftPad - ansi.StringWidth(line)
+		if right < 0 {
+			right = 0
+		}
+		out = append(out,
+			pad.Render(strings.Repeat(" ", leftPad))+line+pad.Render(strings.Repeat(" ", right)))
+	}
+	return strings.Join(out, "\n")
+}
+
+func joinColumns(left []string, leftW int, right []string, rightW int, divider string, rows int) string {
+	if rows < 1 {
+		rows = 1
+	}
+	out := make([]string, rows)
+	for i := 0; i < rows; i++ {
+		l, r := "", ""
+		if i < len(left) {
+			l = fitLine(left[i], leftW)
+		}
+		if i < len(right) {
+			r = fitLine(right[i], rightW)
+		}
+		out[i] = l + " " + divider + " " + r
+	}
+	return strings.Join(out, "\n")
+}
+
+// --- Header Panel ---
+
+func (m model) headerContent(w, h int, th Theme) string {
+	if h <= 0 {
+		return ""
+	}
+	logoRows, logoW := buildLogoRows(m.tickCount, th)
+	badges := strings.Join(m.badgePills(th), " ")
+	meta := m.metaLine(th)
+
+	combined := meta
+	if badges != "" {
+		if combined != "" {
+			combined += "  " + badges
+		} else {
+			combined = badges
+		}
+	}
+	appendMeta := func(lines []string) []string {
+		if len(lines) >= h {
+			return lines
+		}
+		if combined != "" {
+			return append(lines, combined)
+		}
+		if badges != "" {
+			return append(lines, badges)
+		}
+		return lines
+	}
+
+	if h >= len(logoRows) && w >= logoW+3+18 {
+		brand := append([]string{}, logoRows...)
+		brandW := logoW
+
+		// Use the row(s) under the logo for the live badges and attribution.
+		// Prefer one combined row, then fall back to whichever fits.
+		tryAppend := func(candidate string) bool {
+			if candidate == "" || len(brand) >= h {
+				return false
+			}
+			cw := ansi.StringWidth(candidate)
+			nextW := brandW
+			if cw > nextW {
+				nextW = cw
+			}
+			if w < nextW+3+18 {
+				return false
+			}
+			brand = append(brand, candidate)
+			brandW = nextW
+			return true
+		}
+		if !tryAppend(combined) && !tryAppend(badges) {
+			tryAppend(meta)
+		}
+
+		if w >= brandW+3+18 {
+			vw := w - brandW - 3
+			vitals := m.vitalsColumn(vw, th)
+			divider := lipgloss.NewStyle().Foreground(th.Border).Render("│")
+			return joinColumns(brand, brandW, vitals, vw, divider, h)
+		}
+	}
+
+	// Wide but too narrow for the side-by-side vitals column: keep the big
+	// wordmark and put the live vitals on one line underneath it instead.
+	if h >= len(logoRows) && w >= logoW {
+		lines := append([]string{}, logoRows...)
+		if len(lines) < h {
+			if vitals := m.vitalsInline(w, th); vitals != "" {
+				lines = append(lines, vitals)
+			}
+		}
+		return strings.Join(appendMeta(lines), "\n")
+	}
+
+	return m.headerCompact(w, h, th)
+}
+
+func buildLogoRows(tick int, th Theme) ([]string, int) {
+	pinkHex := lipgloss.Color("#D62857")
+	greenHex := lipgloss.Color("#6CC04A")
+
+	iColor := pinkHex
+	if tick%2 == 1 {
+		iColor = greenHex
+	}
+
+	piStyle := lipgloss.NewStyle().Foreground(pinkHex).Bold(true)
+	iStyle := lipgloss.NewStyle().Foreground(iColor).Bold(true)
+	voltStyle := lipgloss.NewStyle().Foreground(greenHex).Bold(true)
+	verStyle := lipgloss.NewStyle().Foreground(th.Muted).Bold(true)
+
+	// Heavy display wordmark (figlet "Chunky"). The art is sliced at the exact
+	// letter boundaries so "Pi" stays pink and "VOLT" green while the whole i
+	// alternates between the two brand colours on every tick.
+	art := []string{
+		` ______ __ ___ ___ _______ _____  _______ `,
+		`|   __ \__|   |   |       |     ||_     _|`,
+		`|    __/  |   |   |   -   |       ||   |  `,
+		`|___|  |__|\_____/|_______|_______||___|  `,
+	}
+	spans := []int{0, 8, 11, 19, 27, 35, 42}
+	styles := []lipgloss.Style{piStyle, iStyle, voltStyle, voltStyle, voltStyle, voltStyle}
+
+	rows := make([]string, 0, len(art))
+	for _, line := range art {
+		var row strings.Builder
+		for i, st := range styles {
+			row.WriteString(st.Render(line[spans[i]:spans[i+1]]))
+		}
+		rows = append(rows, row.String())
+	}
+	rows[len(rows)-1] += verStyle.Render(" " + appVersion)
+
+	width := 0
+	for _, r := range rows {
+		if ww := ansi.StringWidth(r); ww > width {
+			width = ww
+		}
+	}
+	return rows, width
+}
+
+func (m model) metaLine(th Theme) string {
+	pinkHex := lipgloss.Color("#D62857")
+	return lipgloss.NewStyle().Foreground(th.Muted).Render("Made with ") +
+		lipgloss.NewStyle().Foreground(pinkHex).Bold(true).Render("♡") +
+		lipgloss.NewStyle().Foreground(th.Muted).Render(" by ") +
+		lipgloss.NewStyle().Foreground(th.Text).Bold(true).Render("picogeeks.com")
+}
+
+func (m model) badgePills(th Theme) []string {
+	var badges []string
+	if m.snap.IsDemo {
+		badges = append(badges, lipgloss.NewStyle().
+			Background(th.Yellow).
+			Foreground(th.Bg).
+			Bold(true).
+			Padding(0, 1).
+			Render("DEMO"))
+	}
+	if m.paused {
+		badges = append(badges, lipgloss.NewStyle().
+			Background(th.Red).
+			Foreground(th.Bg).
+			Bold(true).
+			Padding(0, 1).
+			Render("PAUSED"))
+	}
+	if time.Now().Before(m.themeToastExp) {
+		badges = append(badges, lipgloss.NewStyle().
+			Background(th.Accent).
+			Foreground(th.Bg).
+			Bold(true).
+			Padding(0, 1).
+			Render("🎨 "+th.Name))
+	}
+	return badges
+}
+
+func (m model) vitalsColumn(w int, th Theme) []string {
+	snap := m.snap
+	labelW := 8
+	if w < 16 {
+		labelW = 6
+	}
+	valW := w - labelW
+	if valW < 1 {
+		valW = 1
+	}
+
+	lbl := lipgloss.NewStyle().Foreground(th.Muted).Width(labelW)
+	val := func(s string, c lipgloss.Color) string {
+		return lipgloss.NewStyle().Foreground(c).Bold(true).Render(truncateWidth(s, valW))
+	}
+
+	cpuText, cpuColor := "N/A", th.Muted
+	if snap.CPUTempOK {
+		cpuText = fmt.Sprintf("%.1f°C", snap.CPUTemp)
+		cpuColor = cpuTempColor(snap.CPUTemp, th)
+	}
+
+	pmicText, pmicColor := "N/A", th.Muted
+	if snap.PMICTempOK {
+		pmicText = fmt.Sprintf("%.1f°C", snap.PMICTemp)
+		pmicColor = th.Cyan
+	}
+
+	extColor := ext5VColor(snap.Ext5V, th)
+	healthStr, healthColor := decodeHealth(snap.ThrottledRaw, th)
+
+	lines := []string{
+		lbl.Render("BOARD") + val(snap.BoardModel, th.Text),
+		lbl.Render("CPU") + val(cpuText, cpuColor),
+		lbl.Render("PMIC") + val(pmicText, pmicColor),
+		lbl.Render("5V IN") + val(fmt.Sprintf("%.2fV", snap.Ext5V), extColor),
+		lbl.Render("STATUS") + val(healthStr, healthColor),
+	}
+	for i := range lines {
+		lines[i] = fitLine(lines[i], w)
+	}
+	return lines
+}
+
+func (m model) headerCompact(w, h int, th Theme) string {
+	if h <= 0 {
+		return ""
+	}
+	lines := []string{m.brandLine(w, th)}
+	if h >= 2 {
+		lines = append(lines, m.vitalsInline(w, th))
+	}
+	if h >= 3 {
+		if extra := m.secondaryVitalsLine(w, th); extra != "" {
+			lines = append(lines, extra)
+		}
+	}
+	if h >= 4 {
+		lines = append(lines, m.metaLine(th))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m model) brandLine(w int, th Theme) string {
+	pinkHex := lipgloss.Color("#D62857")
+	greenHex := lipgloss.Color("#6CC04A")
+	iColor := pinkHex
+	if m.tickCount%2 == 1 {
+		iColor = greenHex
+	}
+	left := lipgloss.NewStyle().Foreground(pinkHex).Bold(true).Render("P") +
+		lipgloss.NewStyle().Foreground(iColor).Bold(true).Render("i") +
+		lipgloss.NewStyle().Foreground(pinkHex).Bold(true).Render("VOLT") +
+		lipgloss.NewStyle().Foreground(th.Muted).Render(" "+appVersion)
+	for _, b := range m.badgePills(th) {
+		left += " " + b
+	}
+	right := lipgloss.NewStyle().Foreground(powerColorFor(m.snap.TotalWatts(), th)).Bold(true).
+		Render(fmt.Sprintf("%.2f W", m.snap.TotalWatts()))
+	return spreadLine(left, right, w)
+}
+
+type styledItem struct {
+	text  string
+	style lipgloss.Style
+}
+
+func joinItemsFit(items []styledItem, sep string, w int) string {
+	var b strings.Builder
+	cur := 0
+	sepW := ansi.StringWidth(sep)
+	for idx, it := range items {
+		tw := ansi.StringWidth(it.text)
+		if tw == 0 {
+			continue
+		}
+		need := tw
+		if cur > 0 {
+			need += sepW
+		}
+		if cur+need > w {
+			// The final item (the health status) is the most important one:
+			// keep it by truncating instead of dropping it from the line.
+			if idx != len(items)-1 {
+				continue
+			}
+			room := w - cur
+			if cur > 0 {
+				room -= sepW
+			}
+			if room < 1 {
+				continue
+			}
+			if cur > 0 {
+				b.WriteString(sep)
+			}
+			b.WriteString(it.style.Render(truncateWidth(it.text, room)))
+			return b.String()
+		}
+		if cur > 0 {
+			b.WriteString(sep)
+		}
+		b.WriteString(it.style.Render(it.text))
+		cur += need
+	}
+	return b.String()
+}
+
+func cpuTempColor(temp float64, th Theme) lipgloss.Color {
+	if temp >= 75 {
+		return th.Red
+	}
+	if temp >= 60 {
+		return th.Yellow
+	}
+	return th.Green
+}
+
+func ext5VColor(volts float64, th Theme) lipgloss.Color {
+	if volts < 4.80 {
+		return th.Red
+	}
+	if volts < 4.95 {
+		return th.Yellow
+	}
+	return th.Green
+}
+
+func powerColorFor(watts float64, th Theme) lipgloss.Color {
+	switch {
+	case watts >= 9.0:
+		return th.Red
+	case watts >= 5.5:
+		return th.Yellow
+	default:
+		return th.Green
+	}
+}
+
+func (m model) vitalsInline(w int, th Theme) string {
+	snap := m.snap
+	cpuText, cpuColor := "CPU N/A", th.Muted
+	if snap.CPUTempOK {
+		cpuText = fmt.Sprintf("CPU %.1f°C", snap.CPUTemp)
+		cpuColor = cpuTempColor(snap.CPUTemp, th)
+	}
+	pmicText, pmicColor := "PMIC N/A", th.Muted
+	if snap.PMICTempOK {
+		pmicText = fmt.Sprintf("PMIC %.1f°C", snap.PMICTemp)
+		pmicColor = th.Cyan
+	}
+	extColor := ext5VColor(snap.Ext5V, th)
+	healthStr, healthColor := decodeHealth(snap.ThrottledRaw, th)
+
+	style := func(c lipgloss.Color) lipgloss.Style {
+		return lipgloss.NewStyle().Foreground(c).Bold(true)
+	}
+	items := []styledItem{
+		{cpuText, style(cpuColor)},
+		{fmt.Sprintf("5V %.2fV", snap.Ext5V), style(extColor)},
+		{pmicText, style(pmicColor)},
+		{healthStr, style(healthColor)},
+	}
+	return joinItemsFit(items, "  ", w)
+}
+
+func (m model) secondaryVitalsLine(w int, th Theme) string {
+	label := lipgloss.NewStyle().Foreground(th.Muted).Render("BOARD ")
+	room := w - ansi.StringWidth(label)
+	if room < 1 {
+		return ""
+	}
+	name := lipgloss.NewStyle().Foreground(th.Text).Bold(true).Render(truncateWidth(m.snap.BoardModel, room))
+	return label + name
+}
+
+// wrapStyled greedily wraps pre-styled items into at most maxLines lines. When
+// items are left over, a "+N" counter is appended to the last line.
+func wrapStyled(items []string, sep string, sepW, w, maxLines int) []string {
+	if maxLines < 1 || w < 1 {
+		return nil
+	}
+	lines, consumed := wrapOnce(items, sep, sepW, w, maxLines)
+	if consumed >= len(items) || len(lines) == 0 {
+		return lines
+	}
+
+	li := len(lines) - 1
+	note := fmt.Sprintf("  +%d", len(items)-consumed)
+	noteW := ansi.StringWidth(note)
+	if noteW >= w {
+		return lines
+	}
+
+	last := lines[li]
+	if ansi.StringWidth(last)+noteW <= w {
+		lines[li] = last + note
+		return lines
+	}
+
+	if idx := strings.LastIndex(last, sep); idx > 0 {
+		base := strings.TrimRight(last[:idx], " ")
+		if base != "" {
+			lines[li] = truncateWidth(base, w-noteW) + fmt.Sprintf("  +%d", len(items)-consumed+1)
+			return lines
+		}
+	}
+
+	lines[li] = truncateWidth(last, w-noteW) + note
+	return lines
+}
+
+func wrapOnce(items []string, sep string, sepW, w, maxLines int) ([]string, int) {
+	var lines []string
+	cur := ""
+	curW := 0
+	consumed := 0
+	for _, it := range items {
+		iw := ansi.StringWidth(it)
+		if iw > w {
+			it = truncateWidth(it, w)
+			iw = ansi.StringWidth(it)
+		}
+		need := iw
+		if curW > 0 {
+			need += sepW
+		}
+		if curW+need > w {
+			lines = append(lines, cur)
+			cur, curW = "", 0
+			if len(lines) >= maxLines {
+				break
+			}
+		}
+		if curW > 0 {
+			cur += sep
+			curW += sepW
+		}
+		cur += it
+		curW += iw
+		consumed++
+	}
+	if len(lines) < maxLines && curW > 0 {
+		lines = append(lines, cur)
+	}
+	return lines, consumed
+}
+
+func (m model) sortedRails() []RailReading {
+	rails := make([]RailReading, len(m.snap.Rails))
+	copy(rails, m.snap.Rails)
+	sort.Slice(rails, func(i, j int) bool {
+		if m.sortByWatts {
+			return rails[i].Watts() > rails[j].Watts()
+		}
+		return rails[i].Label < rails[j].Label
+	})
+	return rails
+}
+
+// --- Fan Panel ---
+
+func (m model) fanContent(w, h int, th Theme) string {
+	if h <= 0 {
+		return ""
+	}
+	snap := m.snap
+
+	modePill := lipgloss.NewStyle().Background(th.Green).Foreground(th.Bg).Bold(true).Padding(0, 1).Render("AUTO")
+	if snap.FanMode == "MANUAL" {
+		modePill = lipgloss.NewStyle().Background(th.Peach).Foreground(th.Bg).Bold(true).Padding(0, 1).Render("MANUAL")
+	}
+
+	muted := func(s string) string { return lipgloss.NewStyle().Foreground(th.Muted).Render(s) }
+	green := func(s string) string { return lipgloss.NewStyle().Foreground(th.Green).Bold(true).Render(s) }
+	cyan := func(s string) string { return lipgloss.NewStyle().Foreground(th.Cyan).Bold(true).Render(s) }
+
+	modeLabel := "MODE "
+	if h < 3 {
+		modeLabel = "FAN MODE "
+	}
+
+	prefix := muted(modeLabel) + modePill + "  " + muted("SPEED ") +
+		green(fmt.Sprintf("%d RPM", snap.FanRPM)) + "  " + muted("DUTY ")
+	suffix := cyan(fmt.Sprintf(" %d%%", snap.FanPWMPct))
+
+	var row1 string
+	if barW := w - ansi.StringWidth(prefix) - ansi.StringWidth(suffix); barW >= 3 {
+		row1 = prefix + renderThinBar(barW, float64(snap.FanPWMPct)/100.0, th.Cyan, th.Border) + suffix
+	} else {
+		left := muted(modeLabel) + modePill + " " + green(fmt.Sprintf("%d RPM", snap.FanRPM))
+		right := cyan(fmt.Sprintf("%d%%", snap.FanPWMPct))
+		compactBarW := w - ansi.StringWidth(left) - ansi.StringWidth(right) - 2
+		if compactBarW >= 3 {
+			row1 = left + " " + renderThinBar(compactBarW, float64(snap.FanPWMPct)/100.0, th.Cyan, th.Border) + " " + right
+		} else {
+			left = muted(modeLabel) + modePill + " · " + green(fmt.Sprintf("%d RPM", snap.FanRPM))
+			row1 = spreadLine(left, right, w)
+		}
+	}
+
+	lines := make([]string, 0, h)
+	if h >= 3 {
+		lines = append(lines, lipgloss.NewStyle().Foreground(th.Cyan).Bold(true).Render("❄️  FAN CONTROL ")+
+			lipgloss.NewStyle().Foreground(th.Muted).Render("(PWM)"))
+	}
+	if h >= 4 {
+		lines = append(lines, "")
+	}
+	lines = append(lines, row1)
+	curveRoom := h - len(lines)
+	curve := m.curveLines(w, curveRoom, th)
+	if len(curve) > 0 {
+		if curveRoom > len(curve) {
+			lines = append(lines, "")
+		}
+		lines = append(lines, curve...)
+	}
+	if m.fanErr != "" && len(lines) < h {
+		lines = append(lines, lipgloss.NewStyle().Foreground(th.Red).Bold(true).
+			Render("⚠ "+truncateWidth(m.fanErr, w-2)))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m model) curveLines(w, maxLines int, th Theme) []string {
+	if maxLines <= 0 || len(m.snap.CurveSteps) == 0 {
+		return nil
+	}
+	steps := m.snap.CurveSteps
+	activeIdx := -1
+	if m.snap.CPUTempOK {
+		activeIdx = 0
+		for i, st := range steps {
+			if m.snap.CPUTemp >= st.MinTemp {
+				activeIdx = i
+			}
+		}
+	}
+	isAuto := m.snap.FanMode == "AUTO"
+
+	build := func(compact bool) []string {
+		cells := make([]string, 0, len(steps))
+		for i, st := range steps {
+			label := st.Label
+			txt := fmt.Sprintf(" %s:%d%% ", label, st.DutyPct)
+			if compact {
+				label = strings.ReplaceAll(label, "°C", "")
+				txt = fmt.Sprintf("%s:%d%%", label, st.DutyPct)
+			}
+			stl := lipgloss.NewStyle().Background(th.Surface).Foreground(th.Muted)
+			if isAuto && i == activeIdx {
+				stl = lipgloss.NewStyle().Background(th.Cyan).Foreground(th.Bg).Bold(true)
+			}
+			cells = append(cells, stl.Render(txt))
+		}
+		return cells
+	}
+
+	full := lipgloss.NewStyle().Foreground(th.Muted).Render("CURVE: ") + strings.Join(build(false), " ")
+	if ansi.StringWidth(full) <= w {
+		return []string{full}
+	}
+
+	compactCells := build(true)
+	compact := lipgloss.NewStyle().Foreground(th.Muted).Render("CURVE ") + strings.Join(compactCells, " ")
+	if ansi.StringWidth(compact) <= w {
+		return []string{compact}
+	}
+
+	return wrapStyled(compactCells, " ", 1, w, maxLines)
+}
+
+// --- Power Panel ---
+
+func (m model) powerContent(w, h int, th Theme) string {
+	if h <= 0 {
+		return ""
+	}
+	snap := m.snap
+	watts := snap.TotalWatts()
+	powerColor := powerColorFor(watts, th)
+
+	muted := func(s string) string { return lipgloss.NewStyle().Foreground(th.Muted).Render(s) }
+	wattsText := lipgloss.NewStyle().Foreground(powerColor).Bold(true).Render(fmt.Sprintf("%.2f W", watts))
+
+	if w < ansi.StringWidth(muted("LIVE DRAW: "))+7 {
+		wattsText = lipgloss.NewStyle().Foreground(powerColor).Bold(true).Render(fmt.Sprintf("%.2f W", watts))
+	}
+	live := lipgloss.NewStyle().Background(th.Surface).Padding(0, 1).
+		Render(muted("LIVE DRAW: ") + wattsText)
+
+	title := lipgloss.NewStyle().Foreground(th.Accent).Bold(true).Render("📈 POWER CONSUMPTION")
+	if ansi.StringWidth(title)+ansi.StringWidth(live)+1 > w {
+		title = lipgloss.NewStyle().Foreground(th.Accent).Bold(true).Render("POWER")
+	}
+	header := spreadLine(title, live, w)
+	if h == 1 {
+		return header
+	}
+
+	peak60, avg60, energy60, hist := m.calc60sStats()
+	sessAvg := watts
+	if m.sessionSamples > 0 {
+		sessAvg = m.sessionSumW / float64(m.sessionSamples)
+	}
+	elapsed := formatDuration(time.Since(m.sessionStart))
+
+	lines := []string{header}
+	if h >= 3 {
+		lines = append(lines, "")
+	}
+	rem := h - len(lines)
+	tableH := 0
+	switch {
+	case w >= 47 && rem >= 10:
+		tableH = 9
+	case w >= 43 && rem >= 8:
+		tableH = 7
+	case rem >= 5:
+		tableH = 4
+	case rem >= 2:
+		tableH = 2
+	case rem >= 1:
+		tableH = 1
+	}
+	if tableH > rem {
+		tableH = rem
+	}
+	sparkH := rem - tableH
+
+	if sparkH > 0 {
+		lines = append(lines, strings.Split(renderMultiRowSparkline(hist, w, sparkH, th), "\n")...)
+	}
+	lines = append(lines, renderMetricsTable(w, elapsed, peak60, m.sessionPeakW, avg60, sessAvg, energy60*1000.0, m.sessionEnergyW*1000.0, tableH, th)...)
+	return strings.Join(lines, "\n")
+}
+
+// --- Metrics Table ---
+
+func renderMetricsTable(availW int, elapsed string, peak60, peakSess, avg60, avgSess, mwh60, mwhSess float64, lines int, th Theme) []string {
+	if lines <= 0 {
+		return nil
+	}
+	if availW < 8 {
+		availW = 8
+	}
+
+	bdr := lipgloss.NewStyle().Foreground(th.Border)
+	cell := func(s string, width int, align lipgloss.Position, st lipgloss.Style) string {
+		if width < 3 {
+			width = 3
+		}
+		return st.Width(width).Align(align).Render(" " + truncateWidth(s, width-2) + " ")
+	}
+	right := func(s string) string { return truncateWidth(s, availW) }
+
+	boxed := func(full bool) []string {
+		c1 := 13
+		if availW-4 < 30 {
+			c1 = 10
+		}
+		rest := availW - 4 - c1
+		if rest < 12 {
+			rest = 12
+		}
+		c2 := rest / 2
+		c3 := rest - c2
+
+		top := bdr.Render("┌" + strings.Repeat("─", c1) + "┬" + strings.Repeat("─", c2) + "┬" + strings.Repeat("─", c3) + "┐")
+		mid := bdr.Render("├" + strings.Repeat("─", c1) + "┼" + strings.Repeat("─", c2) + "┼" + strings.Repeat("─", c3) + "┤")
+		bot := bdr.Render("└" + strings.Repeat("─", c1) + "┴" + strings.Repeat("─", c2) + "┴" + strings.Repeat("─", c3) + "┘")
+		v := bdr.Render("│")
+
+		hdr := v +
+			cell("METRIC", c1, lipgloss.Left, lipgloss.NewStyle().Foreground(th.Muted).Bold(true)) + v +
+			cell("LAST 60s", c2, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Cyan).Bold(true)) + v +
+			cell("SESSION "+elapsed, c3, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Accent).Bold(true)) + v
+
+		rowPeak := v +
+			cell("Peak Draw", c1, lipgloss.Left, lipgloss.NewStyle().Foreground(th.Text)) + v +
+			cell(fmt.Sprintf("%.2f W", peak60), c2, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Red).Bold(true)) + v +
+			cell(fmt.Sprintf("%.2f W", peakSess), c3, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Red).Bold(true)) + v
+
+		rowAvg := v +
+			cell("Avg Draw", c1, lipgloss.Left, lipgloss.NewStyle().Foreground(th.Text)) + v +
+			cell(fmt.Sprintf("%.2f W", avg60), c2, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Text).Bold(true)) + v +
+			cell(fmt.Sprintf("%.2f W", avgSess), c3, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Text).Bold(true)) + v
+
+		rowEnergy := v +
+			cell("Energy", c1, lipgloss.Left, lipgloss.NewStyle().Foreground(th.Text)) + v +
+			cell(fmt.Sprintf("%.2f mWh", mwh60), c2, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Yellow).Bold(true)) + v +
+			cell(fmt.Sprintf("%.1f mWh", mwhSess), c3, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Yellow).Bold(true)) + v
+
+		if full {
+			return []string{top, hdr, mid, rowPeak, mid, rowAvg, mid, rowEnergy, bot}
+		}
+		return []string{top, hdr, mid, rowPeak, rowAvg, rowEnergy, bot}
+	}
+
+	if lines >= 9 && availW >= 47 {
+		return boxed(true)
+	}
+	if lines >= 7 && availW >= 43 {
+		return boxed(false)
+	}
+
+	if lines >= 4 {
+		c1 := 12
+		rest := availW - c1
+		if rest < 10 {
+			rest = 10
+		}
+		c2 := rest / 2
+		c3 := rest - c2
+		hdr := cell("METRIC", c1, lipgloss.Left, lipgloss.NewStyle().Foreground(th.Muted).Bold(true)) +
+			cell("LAST 60s", c2, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Cyan).Bold(true)) +
+			cell("SESSION", c3, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Accent).Bold(true))
+		rowPeak := cell("Peak", c1, lipgloss.Left, lipgloss.NewStyle().Foreground(th.Text)) +
+			cell(fmt.Sprintf("%.2f W", peak60), c2, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Red).Bold(true)) +
+			cell(fmt.Sprintf("%.2f W", peakSess), c3, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Red).Bold(true))
+		rowAvg := cell("Avg", c1, lipgloss.Left, lipgloss.NewStyle().Foreground(th.Text)) +
+			cell(fmt.Sprintf("%.2f W", avg60), c2, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Text).Bold(true)) +
+			cell(fmt.Sprintf("%.2f W", avgSess), c3, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Text).Bold(true))
+		rowEnergy := cell("Energy", c1, lipgloss.Left, lipgloss.NewStyle().Foreground(th.Text)) +
+			cell(fmt.Sprintf("%.1f mWh", mwh60), c2, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Yellow).Bold(true)) +
+			cell(fmt.Sprintf("%.1f mWh", mwhSess), c3, lipgloss.Right, lipgloss.NewStyle().Foreground(th.Yellow).Bold(true))
+		return []string{hdr, rowPeak, rowAvg, rowEnergy}
+	}
+
+	if lines >= 2 {
+		return []string{
+			right(fmt.Sprintf("Peak %.2f / %.2f W · Avg %.2f / %.2f W", peak60, peakSess, avg60, avgSess)),
+			right(fmt.Sprintf("Energy %.1f / %.1f mWh · %s", mwh60, mwhSess, elapsed)),
+		}
+	}
+
+	return []string{right(fmt.Sprintf("P %.2fW · A %.2fW · E %.1f mWh", peak60, avg60, mwh60))}
+}
+
+// --- PMIC Power Rails ---
+
+func (m model) renderRailsContent(w, h int, th Theme) string {
+	if h <= 0 || w <= 0 {
+		return ""
+	}
+	rails := m.sortedRails()
+	total := m.snap.TotalWatts()
+	railColors := []lipgloss.Color{th.Cyan, th.Green, th.Yellow, th.Accent, th.Peach, th.Primary}
+	title := lipgloss.NewStyle().Foreground(th.Primary).Bold(true).Render("⚡ PMIC POWER RAILS")
+
+	if h == 1 {
+		items := make([]string, 0, len(rails))
+		for i, r := range rails {
+			c := railColors[i%len(railColors)]
+			items = append(items, lipgloss.NewStyle().Foreground(c).Bold(true).Render(r.Label)+
+				lipgloss.NewStyle().Foreground(th.Text).Render(fmt.Sprintf(" %.2fW", r.Watts())))
+		}
+		lines := wrapStyled(items, "  ", 2, w, 1)
+		if len(lines) == 0 {
+			return ""
+		}
+		return fitLine(lines[0], w)
+	}
+
+	// Match the fan and power panels: keep one breathing row between the title
+	// and the content whenever the panel is tall enough for it.
+	pad := h >= 3
+	rowsAvail := h - 1
+	if pad {
+		rowsAvail--
+	}
+	note := func(hidden int) string {
+		if hidden <= 0 {
+			return ""
+		}
+		return lipgloss.NewStyle().Foreground(th.Muted).Render(fmt.Sprintf(" +%d", hidden))
+	}
+	shareOf := func(r RailReading) float64 {
+		if total <= 0 {
+			return 0
+		}
+		return r.Watts() / total
+	}
+
+	if rowsAvail == 1 && w < 45 && !pad {
+		icon := lipgloss.NewStyle().Foreground(th.Primary).Bold(true).Render("⚡ ")
+		items := make([]string, 0, len(rails))
+		for i, r := range rails {
+			c := railColors[i%len(railColors)]
+			items = append(items, lipgloss.NewStyle().Foreground(c).Bold(true).Render(r.Label)+
+				lipgloss.NewStyle().Foreground(th.Text).Render(fmt.Sprintf(" %.2fW", r.Watts())))
+		}
+		line := wrapStyled(items, "  ", 2, w-ansi.StringWidth(icon), 1)
+		if len(line) == 0 {
+			return ""
+		}
+		return icon + line[0]
+	}
+
+	if w >= 45 && rowsAvail < 8 {
+		colW := (w - 3) / 2
+		visible := len(rails)
+		if visible > rowsAvail*2 {
+			visible = rowsAvail * 2
+		}
+		half := (visible + 1) / 2
+		sep := lipgloss.NewStyle().Foreground(th.Border).Render(" │ ")
+
+		cell := func(idx int) string {
+			if idx >= visible {
+				return strings.Repeat(" ", colW)
+			}
+			r := rails[idx]
+			c := railColors[idx%len(railColors)]
+			barW := 0
+			if colW >= 30 {
+				barW = colW - 15
+				if barW > 8 {
+					barW = 8
+				}
+				if barW < 3 {
+					barW = 0
+				}
+			}
+			labelW := colW - 6
+			if barW > 0 {
+				labelW = colW - 7 - barW
+			}
+			if labelW < 3 {
+				labelW = 3
+			}
+			lbl := lipgloss.NewStyle().Foreground(c).Bold(true).Render(r.Label) +
+				lipgloss.NewStyle().Foreground(th.Muted).Render(" "+r.Name)
+			lbl = fitLine(truncateWidth(lbl, labelW), labelW)
+			watts := lipgloss.NewStyle().Foreground(th.Text).Bold(true).Width(6).Align(lipgloss.Right).
+				Render(fmt.Sprintf("%.2fW", r.Watts()))
+			if barW > 0 {
+				return lbl + watts + " " + renderThinBar(barW, shareOf(r), c, th.Border)
+			}
+			return lbl + watts
+		}
+
+		var grid []string
+		for row := 0; row < half; row++ {
+			grid = append(grid, cell(row)+sep+cell(row+half))
+		}
+		body := title + note(len(rails)-visible)
+		if pad {
+			body += "\n"
+		}
+		return body + "\n" + strings.Join(grid, "\n")
+	}
+
+	full := w >= 44
+	labelW := 23
+	if !full {
+		labelW = w - 10
+		if labelW > 23 {
+			labelW = 23
+		}
+		if labelW < 4 {
+			labelW = 4
+		}
+	}
+
+	showShare := full
+	showBar := full || w >= 26
+	var barW int
+	if full {
+		barW = w - labelW - 16
+	} else if showBar {
+		barW = w - labelW - 9
+	}
+	if showBar && barW < 2 {
+		showBar = false
+	}
+
+	headerRows := 0
+	if full && rowsAvail >= len(rails)+2 {
+		headerRows = 1
+	}
+	capacity := rowsAvail - headerRows
+	if capacity < 1 {
+		capacity = 1
+	}
+	visible := len(rails)
+	if visible > capacity {
+		visible = capacity
+	}
+	spaced := visible == len(rails) && rowsAvail-headerRows >= visible*2-1 && visible > 1
+
+	var rows []string
+	if headerRows > 0 {
+		hdr := fmt.Sprintf("%-*s %6s %6s  %s", labelW, "SUBSYSTEM (RAIL)", "WATTS", "SHARE", "LOAD")
+		rows = append(rows, lipgloss.NewStyle().Foreground(th.Muted).Bold(true).
+			Render(truncateWidth(hdr, w)))
+	}
+	for i := 0; i < visible; i++ {
+		r := rails[i]
+		c := railColors[i%len(railColors)]
+		label := lipgloss.NewStyle().Foreground(c).Bold(true).Render(r.Label) +
+			lipgloss.NewStyle().Foreground(th.Muted).Render(" "+r.Name)
+		label = fitLine(truncateWidth(label, labelW), labelW)
+
+		row := label + " " + lipgloss.NewStyle().Foreground(th.Text).Bold(true).
+			Width(6).Align(lipgloss.Right).Render(fmt.Sprintf("%.2fW", r.Watts()))
+		if showShare {
+			row += " " + lipgloss.NewStyle().Foreground(th.Muted).Width(6).Align(lipgloss.Right).
+				Render(fmt.Sprintf("%.1f%%", shareOf(r)*100))
+		}
+		if showBar {
+			row += "  " + renderThinBar(barW, shareOf(r), c, th.Border)
+		}
+		rows = append(rows, row)
+	}
+
+	if spaced && len(rows) > headerRows {
+		railRows := rows[headerRows:]
+		free := rowsAvail - headerRows - len(railRows)
+		gaps := len(railRows) - 1
+		if free > 0 && gaps > 0 {
+			baseGap := free / gaps
+			rem := free % gaps
+			spacedRows := make([]string, 0, rowsAvail)
+			spacedRows = append(spacedRows, rows[:headerRows]...)
+			for i, row := range railRows {
+				if i > 0 {
+					gap := baseGap
+					if i-1 < rem {
+						gap++
+					}
+					for j := 0; j < gap; j++ {
+						spacedRows = append(spacedRows, "")
+					}
+				}
+				spacedRows = append(spacedRows, row)
+			}
+			rows = spacedRows
+		}
+	}
+
+	body := title + note(len(rails)-visible)
+	if pad {
+		body += "\n"
+	}
+	if len(rows) > 0 {
+		body += "\n" + strings.Join(rows, "\n")
+	}
+	return body
+}
+
+// --- Footer ---
+
+func renderFooter(w int, sortByWatts bool, th Theme) string {
+	if w <= 0 {
+		return ""
+	}
+	sortLabel := "Name"
+	if sortByWatts {
+		sortLabel = "Watts"
+	}
+	pill := func(k, desc string, c lipgloss.Color) string {
+		return lipgloss.NewStyle().Background(c).Foreground(th.Bg).Bold(true).Render(" "+k+" ") +
+			lipgloss.NewStyle().Foreground(th.Text).Render(" "+desc+"  ")
+	}
+
+	full := pill("Q", "Quit", th.Red) +
+		pill("M", "Fan Mode", th.Green) +
+		pill("+/-", "PWM", th.Peach) +
+		pill("T", "Theme", th.Accent) +
+		pill("S", "Sort: "+sortLabel, th.Primary) +
+		pill("R", "Reset", th.Cyan) +
+		pill("P", "Pause", th.Yellow)
+	if ansi.StringWidth(full) <= w {
+		return full
+	}
+
+	compact := pill("Q", "quit", th.Red) +
+		pill("M", "Fan Mode", th.Green) +
+		pill("+/-", "pwm", th.Peach) +
+		pill("T", "theme", th.Accent) +
+		pill("S", "sort", th.Primary) +
+		pill("R", "reset", th.Cyan) +
+		pill("P", "pause", th.Yellow)
+	if ansi.StringWidth(compact) <= w {
+		return compact
+	}
+
+	tiny := pill("Q", "quit", th.Red) +
+		pill("M", "Fan Mode", th.Green) +
+		pill("T", "theme", th.Accent) +
+		pill("P", "pause", th.Yellow)
+	if ansi.StringWidth(tiny) <= w {
+		return tiny
+	}
+
+	plain := lipgloss.NewStyle().Foreground(th.Muted).Render("Q quit  M Fan Mode  T theme  P pause")
+	if ansi.StringWidth(plain) <= w {
+		return plain
+	}
+	return truncateWidth(plain, w)
+}
+
+func formatDuration(d time.Duration) string {
+	d = d.Round(time.Second)
+	h := d / time.Hour
+	d -= h * time.Hour
+	m := d / time.Minute
+	d -= m * time.Minute
+	s := d / time.Second
+	if h > 0 {
+		return fmt.Sprintf("%dh%02dm%02ds", h, m, s)
+	}
+	return fmt.Sprintf("%02dm%02ds", m, s)
+}
+
+func renderThinBar(width int, ratio float64, fillColor, emptyColor lipgloss.Color) string {
+	ratio = math.Max(0, math.Min(1, ratio))
+	filled := int(math.Round(float64(width) * ratio))
+	empty := width - filled
+	return lipgloss.NewStyle().Foreground(fillColor).Bold(true).Render(strings.Repeat("━", filled)) +
+		lipgloss.NewStyle().Foreground(emptyColor).Render(strings.Repeat("─", empty))
+}
+
+func renderMultiRowSparkline(history []float64, width, height int, th Theme) string {
+	subBlocks := []rune(" ▁▂▃▄▅▆▇█")
+	if len(history) == 0 {
+		var emptyRows []string
+		for r := 0; r < height; r++ {
+			if r == height-1 {
+				emptyRows = append(emptyRows, lipgloss.NewStyle().Foreground(th.Muted).Render(strings.Repeat("·", width)))
+			} else {
+				emptyRows = append(emptyRows, strings.Repeat(" ", width))
+			}
+		}
+		return strings.Join(emptyRows, "\n")
+	}
+
+	samples := history
+	if len(samples) > width {
+		samples = samples[len(samples)-width:]
+	}
+
+	lo, hi := samples[0], samples[0]
+	for _, v := range samples {
+		if v < lo {
+			lo = v
+		}
+		if v > hi {
+			hi = v
+		}
+	}
+	span := math.Max(hi-lo, 0.35)
+
+	rows := make([]strings.Builder, height)
+	for _, v := range samples {
+		norm := (v - lo) / span
+		totalUnits := norm * float64(height*8)
+		if totalUnits < 1 {
+			totalUnits = 1
+		}
+
+		c := th.Green
+		if v >= 9.0 {
+			c = th.Red
+		} else if v >= 5.5 {
+			c = th.Yellow
+		} else if v >= 4.0 {
+			c = th.Cyan
+		}
+		cellStyle := lipgloss.NewStyle().Foreground(c)
+
+		for r := 0; r < height; r++ {
+			rowFromBottom := height - 1 - r
+			rowBase := float64(rowFromBottom * 8)
+			fill := int(math.Round(totalUnits - rowBase))
+			if fill <= 0 {
+				rows[r].WriteRune(' ')
+			} else if fill >= 8 {
+				rows[r].WriteString(cellStyle.Render("█"))
+			} else {
+				rows[r].WriteString(cellStyle.Render(string(subBlocks[fill])))
+			}
+		}
+	}
+
+	out := make([]string, height)
+	for r := 0; r < height; r++ {
+		out[r] = rows[r].String()
+	}
+	return strings.Join(out, "\n")
+}
+
+func decodeHealth(flags uint64, th Theme) (string, lipgloss.Color) {
+	if flags == 0 {
+		return "✔ HEALTHY", th.Green
+	}
+	var issues []string
+	if flags&0x1 != 0 {
+		issues = append(issues, "UNDERVOLT")
+	}
+	if flags&0x2 != 0 {
+		issues = append(issues, "FREQ CAPPED")
+	}
+	if flags&0x4 != 0 {
+		issues = append(issues, "THROTTLED")
+	}
+	if flags&0x8 != 0 {
+		issues = append(issues, "SOFT TEMP")
+	}
+	if len(issues) > 0 {
+		if flags&0xFFFF0000 != 0 {
+			issues = append(issues, fmt.Sprintf("HIST 0x%x", flags>>16))
+		}
+		return "⚠ " + strings.Join(issues, " | "), th.Red
+	}
+	return fmt.Sprintf("PAST EVENT (0x%x)", flags), th.Yellow
+}
+
+func main() {
+	interval := flag.Duration("interval", 500*time.Millisecond, "Telemetry refresh interval")
+	demo := flag.Bool("demo", false, "Force simulated Pi 5 telemetry")
+	flag.Parse()
+
+	refresh := *interval
+	if refresh < 100*time.Millisecond {
+		fmt.Fprintf(os.Stderr, "Warning: --interval %v is below minimum 100ms; clamping to 100ms\n", refresh)
+		refresh = 100 * time.Millisecond
+	}
+
+	reader := NewHardwareReader(*demo)
+	defer func() {
+		if reader.IsPi5 && !reader.DemoMode && reader.FanTouched() {
+			_ = reader.SetFan("AUTO", 0)
+		}
+	}()
+
+	p := tea.NewProgram(
+		model{
+			reader:       reader,
+			interval:     refresh,
+			sessionStart: time.Now(),
+			sortByWatts:  true,
+		},
+		tea.WithAltScreen(),
+	)
+
+	if _, err := p.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
+		os.Exit(1)
+	}
+}

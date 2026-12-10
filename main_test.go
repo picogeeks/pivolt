@@ -1,0 +1,461 @@
+package main
+
+import (
+	"errors"
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+)
+
+func demoModel(w, h int) model {
+	reader := &HardwareReader{
+		IsPi5:        true,
+		BoardModel:   "Raspberry Pi 5 Model B Rev 1.0",
+		DemoMode:     true,
+		FanMode:      "AUTO",
+		ManualPWMPct: 45,
+		CurveSteps:   readPi5ThermalCurve(),
+		StartTime:    time.Now().Add(-42 * time.Second),
+	}
+	snap := reader.readSimulated("AUTO", 45)
+
+	now := time.Now()
+	samples := make([]TimedSample, 0, 40)
+	for i := 0; i < 40; i++ {
+		samples = append(samples, TimedSample{
+			Timestamp: now.Add(time.Duration(i-40) * time.Second),
+			Watts:     5.0 + float64(i%7)*0.4,
+		})
+	}
+
+	return model{
+		reader:         reader,
+		interval:       500 * time.Millisecond,
+		snap:           snap,
+		hasSnap:        true,
+		samples60s:     samples,
+		sessionPeakW:   9.1,
+		sessionSumW:    5.3 * 40,
+		sessionSamples: 40,
+		sessionEnergyW: 1.2,
+		sessionStart:   time.Now().Add(-42 * time.Second),
+		sortByWatts:    true,
+		tickCount:      3,
+		width:          w,
+		height:         h,
+	}
+}
+
+var viewSizes = [][2]int{
+	{80, 24}, {81, 25}, {90, 30}, {99, 24},
+	{100, 24}, {116, 26}, {120, 40}, {128, 32},
+	{140, 40}, {160, 24}, {160, 50}, {200, 60}, {240, 70}, {80, 40},
+}
+
+func TestViewFillsTerminalExactly(t *testing.T) {
+	for _, sz := range viewSizes {
+		w, h := sz[0], sz[1]
+		out := demoModel(w, h).View()
+		lines := strings.Split(out, "\n")
+		if len(lines) != h {
+			t.Errorf("%dx%d: got %d lines, want %d", w, h, len(lines), h)
+			continue
+		}
+		for i, line := range lines {
+			if got := ansi.StringWidth(line); got != w {
+				t.Errorf("%dx%d: line %d width %d, want %d: %q", w, h, i+1, got, w, ansi.Strip(line))
+			}
+		}
+		tail := lines
+		if len(tail) > 3 {
+			tail = tail[len(tail)-3:]
+		}
+		if !strings.Contains(strings.ToLower(ansi.Strip(strings.Join(tail, "\n"))), "quit") {
+			t.Errorf("%dx%d: footer missing from view tail: %q", w, h, ansi.Strip(strings.Join(tail, "\n")))
+		}
+	}
+}
+
+func TestViewNeverScrollsContentOffScreen(t *testing.T) {
+	for _, sz := range viewSizes {
+		w, h := sz[0], sz[1]
+		plain := ansi.Strip(demoModel(w, h).View())
+		if strings.Contains(plain, "Terminal size too small") {
+			t.Errorf("%dx%d: fell back to the too-small notice", w, h)
+		}
+	}
+}
+
+func TestViewShowsKeyInfo(t *testing.T) {
+	for _, sz := range [][2]int{{80, 24}, {100, 24}, {116, 26}, {140, 40}, {200, 60}} {
+		plain := ansi.Strip(demoModel(sz[0], sz[1]).View())
+		for _, want := range []string{"CPU", "FAN", "POWER", "RAILS"} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("%dx%d: missing %q in view", sz[0], sz[1], want)
+			}
+		}
+	}
+}
+
+func TestViewTooSmallNotice(t *testing.T) {
+	for _, sz := range [][2]int{{79, 24}, {80, 23}, {60, 18}, {30, 8}} {
+		w, h := sz[0], sz[1]
+		out := demoModel(w, h).View()
+		plain := ansi.Strip(out)
+		if !strings.Contains(plain, "Terminal size too small:") {
+			t.Errorf("%dx%d: missing btop-style heading:\n%s", w, h, plain)
+		}
+		if !strings.Contains(plain, "Needed for current config:") {
+			t.Errorf("%dx%d: missing requirement line:\n%s", w, h, plain)
+		}
+		if strings.Contains(plain, "PMIC POWER RAILS") {
+			t.Errorf("%dx%d: small terminal should not render the dashboard", w, h)
+		}
+		lines := strings.Split(out, "\n")
+		if len(lines) != h {
+			t.Errorf("%dx%d: notice height %d, want %d", w, h, len(lines), h)
+		}
+		for _, line := range lines {
+			if got := ansi.StringWidth(line); got != w {
+				t.Errorf("%dx%d: notice line width %d, want %d", w, h, got, w)
+			}
+		}
+	}
+}
+
+func TestViewTooSmallNoticeFitsTinyTerminals(t *testing.T) {
+	for _, sz := range [][2]int{{20, 5}, {10, 3}, {1, 1}} {
+		w, h := sz[0], sz[1]
+		lines := strings.Split(demoModel(w, h).View(), "\n")
+		if len(lines) != h {
+			t.Errorf("%dx%d: notice height %d, want %d", w, h, len(lines), h)
+		}
+		for _, line := range lines {
+			if got := ansi.StringWidth(line); got > w {
+				t.Errorf("%dx%d: notice line width %d exceeds terminal", w, h, got)
+			}
+		}
+	}
+}
+
+func TestViewSizeNoticeReportsCurrentAndRequired(t *testing.T) {
+	plain := ansi.Strip(demoModel(79, 24).View())
+	for _, want := range []string{
+		"Width = 79 Height = 24",
+		"Width = 80 Height = 24",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("missing %q in notice:\n%s", want, plain)
+		}
+	}
+}
+
+func TestStackedLayoutIsFullBleed(t *testing.T) {
+	lines := strings.Split(ansi.Strip(demoModel(80, 24).View()), "\n")
+	if !strings.HasPrefix(lines[0], "╭") {
+		t.Errorf("stacked layout should start with a panel border, got %q", lines[0])
+	}
+	last := strings.ToLower(lines[len(lines)-1])
+	if !strings.Contains(last, "quit") {
+		t.Errorf("footer should be the last row in the borderless stacked layout, got %q", last)
+	}
+	if !strings.Contains(last, "fan mode") {
+		t.Errorf("compact footer should spell out \"Fan Mode\", got %q", last)
+	}
+	if !strings.HasPrefix(lines[len(lines)-1], "  ") {
+		t.Errorf("stacked footer should have a left margin aligned with panel content, got %q", lines[len(lines)-1])
+	}
+	if strings.Contains(lines[1], "╭") {
+		t.Errorf("stacked layout still has an outer shell: %q", lines[1])
+	}
+	plain := strings.Join(lines, "\n")
+	if !strings.Contains(plain, "FAN CONTROL") {
+		t.Errorf("stacked layout should keep the fan panel title")
+	}
+	corners := 0
+	for _, line := range lines {
+		if strings.HasPrefix(line, "╭") {
+			corners++
+		}
+	}
+	if corners != 4 {
+		t.Errorf("stacked layout should keep 4 separate panels, got %d top borders", corners)
+	}
+	if len(lines) > 1 && strings.TrimSpace(lines[len(lines)-2]) == "" {
+		t.Errorf("footer should sit directly under the panels at the minimum height")
+	}
+}
+
+func TestWideLayoutFillsVeryWideTerminals(t *testing.T) {
+	for _, sz := range [][2]int{{160, 50}, {200, 60}, {240, 70}} {
+		out := demoModel(sz[0], sz[1]).View()
+		lines := strings.Split(out, "\n")
+		if len(lines) != sz[1] {
+			t.Errorf("%dx%d: %d lines", sz[0], sz[1], len(lines))
+		}
+		for _, line := range lines {
+			if got := ansi.StringWidth(line); got != sz[0] {
+				t.Errorf("%dx%d: line width %d, want %d", sz[0], sz[1], got, sz[0])
+				break
+			}
+		}
+	}
+}
+
+func TestViewEveryThemeFits(t *testing.T) {
+	for i := range themes {
+		for _, sz := range [][2]int{{80, 24}, {100, 24}, {116, 26}, {140, 40}} {
+			m := demoModel(sz[0], sz[1])
+			m.themeIdx = i
+			lines := strings.Split(m.View(), "\n")
+			if len(lines) != sz[1] {
+				t.Errorf("theme %s %dx%d: %d lines", themes[i].Name, sz[0], sz[1], len(lines))
+			}
+			for _, line := range lines {
+				if ansi.StringWidth(line) != sz[0] {
+					t.Errorf("theme %s %dx%d: line width %d", themes[i].Name, sz[0], sz[1], ansi.StringWidth(line))
+					break
+				}
+			}
+		}
+	}
+}
+
+func TestLogoIsBoldWordmark(t *testing.T) {
+	rows, width := buildLogoRows(0, themes[0])
+	if len(rows) != 4 {
+		t.Fatalf("logo has %d rows, want 4", len(rows))
+	}
+	baseW := ansi.StringWidth(rows[0])
+	if baseW != 42 {
+		t.Errorf("logo base width %d, want 42", baseW)
+	}
+	for i := 0; i < len(rows)-1; i++ {
+		if got := ansi.StringWidth(rows[i]); got != baseW {
+			t.Errorf("logo row %d width %d, want %d", i, got, baseW)
+		}
+	}
+	if width <= baseW {
+		t.Errorf("logo width %d should include the appended version", width)
+	}
+}
+
+func TestWideHeaderFitsAcrossWidths(t *testing.T) {
+	for w := 100; w <= 160; w += 2 {
+		for _, h := range []int{24, 26, 40} {
+			lines := strings.Split(demoModel(w, h).View(), "\n")
+			if len(lines) != h {
+				t.Errorf("%dx%d: %d lines", w, h, len(lines))
+				continue
+			}
+			for _, line := range lines {
+				if got := ansi.StringWidth(line); got != w {
+					t.Errorf("%dx%d: line width %d", w, h, got)
+					break
+				}
+			}
+		}
+	}
+}
+
+func TestInlineVitalsPutHealthLast(t *testing.T) {
+	line := ansi.Strip(demoModel(80, 24).vitalsInline(74, themes[0]))
+	cpu := strings.Index(line, "CPU")
+	health := strings.Index(line, "HEALTHY")
+	if cpu < 0 || health < 0 {
+		t.Fatalf("inline vitals missing expected labels: %q", line)
+	}
+	if health < cpu {
+		t.Errorf("health status should come last in the compact header, got %q", line)
+	}
+}
+
+func TestStackedPanelsDropTitleGap(t *testing.T) {
+	// The stacked layout spends its rows on data: no blank spacer under any
+	// panel title.
+	lines := strings.Split(ansi.Strip(demoModel(80, 24).View()), "\n")
+	for _, title := range []string{"FAN CONTROL", "POWER CONSUMPTION", "PMIC POWER RAILS"} {
+		found := false
+		for i, line := range lines {
+			if !strings.Contains(line, title) {
+				continue
+			}
+			found = true
+			if i+1 < len(lines) {
+				inner := strings.TrimSpace(strings.ReplaceAll(lines[i+1], "│", ""))
+				if inner == "" {
+					t.Errorf("%s should not have a blank row underneath it", title)
+				}
+			}
+			break
+		}
+		if !found {
+			t.Errorf("%s title not found", title)
+		}
+	}
+}
+
+func TestMetaLineUsesOutlineHeart(t *testing.T) {
+	got := ansi.Strip(demoModel(80, 24).metaLine(themes[0]))
+	if !strings.Contains(got, "♡") {
+		t.Errorf("meta line should use the outline heart, got %q", got)
+	}
+	if strings.Contains(got, "❤") {
+		t.Errorf("meta line should not use the filled heart, got %q", got)
+	}
+}
+
+func TestParseADC(t *testing.T) {
+	raw := `
+  VDD_CORE_A current(7)=2.50000000A
+  VDD_CORE_V volt(15)=0.85000000V
+  DDR_VDD2_A current(1)=0.40000000A
+  DDR_VDD2_V volt(9)=1.10000000V
+  EXT5V_V volt(24)=5.08000000V
+`
+	rails, ext5v := parseADC(raw)
+	if math.Abs(ext5v-5.08) > 1e-6 {
+		t.Fatalf("ext5v = %v, want 5.08", ext5v)
+	}
+	if len(rails) != 2 {
+		t.Fatalf("got %d rails, want 2", len(rails))
+	}
+	found := map[string]RailReading{}
+	for _, r := range rails {
+		found[r.Name] = r
+	}
+	core, ok := found["VDD_CORE"]
+	if !ok {
+		t.Fatal("missing VDD_CORE rail")
+	}
+	if core.Label != "CPU & GPU" || math.Abs(core.Watts()-2.125) > 1e-6 {
+		t.Errorf("unexpected VDD_CORE reading: %+v", core)
+	}
+}
+
+func TestParseTemp(t *testing.T) {
+	if v, ok := parseTemp("temp=54.3'C\n", nil); !ok || math.Abs(v-54.3) > 1e-6 {
+		t.Errorf("valid temp: got (%v, %v), want (54.3, true)", v, ok)
+	}
+	if _, ok := parseTemp("invalid", nil); ok {
+		t.Error("expected malformed output to return ok=false")
+	}
+	if _, ok := parseTemp("temp=54.3'C", errors.New("boom")); ok {
+		t.Error("expected error to return ok=false")
+	}
+}
+
+func TestDecodeHealth(t *testing.T) {
+	th := themes[0]
+
+	s, c := decodeHealth(0, th)
+	if !strings.Contains(s, "HEALTHY") || c != th.Green {
+		t.Errorf("0: got (%q, %v)", s, c)
+	}
+
+	s, c = decodeHealth(0x1|0x8, th)
+	if !strings.Contains(s, "UNDERVOLT") || !strings.Contains(s, "SOFT TEMP") || c != th.Red {
+		t.Errorf("0x9: got (%q, %v)", s, c)
+	}
+
+	s, c = decodeHealth(0x4|0x40000, th)
+	if !strings.Contains(s, "THROTTLED") || !strings.Contains(s, "HIST 0x4") || c != th.Red {
+		t.Errorf("0x40004: got (%q, %v)", s, c)
+	}
+
+	s, c = decodeHealth(0x50000, th)
+	if !strings.Contains(s, "PAST EVENT (0x50000)") || c != th.Yellow {
+		t.Errorf("0x50000: got (%q, %v)", s, c)
+	}
+}
+
+func TestCalc60sStats(t *testing.T) {
+	m := model{}
+	peak, avg, energy, hist := m.calc60sStats()
+	if peak != 0 || avg != 0 || energy != 0 || hist != nil {
+		t.Fatalf("empty stats should all be zero, got %v %v %v %v", peak, avg, energy, hist)
+	}
+
+	t0 := time.Now()
+	m.samples60s = []TimedSample{
+		{Timestamp: t0, Watts: 4.0},
+		{Timestamp: t0.Add(3600 * time.Millisecond), Watts: 6.0},
+		{Timestamp: t0.Add(7200 * time.Millisecond), Watts: 5.0},
+	}
+	peak, avg, energy, hist = m.calc60sStats()
+	if peak != 6.0 || math.Abs(avg-5.0) > 1e-6 || len(hist) != 3 {
+		t.Errorf("got peak=%v avg=%v len=%d", peak, avg, len(hist))
+	}
+	wantEnergy := 6.0*0.001 + 5.0*0.001
+	if math.Abs(energy-wantEnergy) > 1e-9 {
+		t.Errorf("energy = %v, want %v", energy, wantEnergy)
+	}
+}
+
+func TestUpdateKeybindingsAndFanHints(t *testing.T) {
+	m := demoModel(120, 40)
+
+	// Toggle pause
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	m = next.(model)
+	if !m.paused {
+		t.Error("expected paused=true after pressing p")
+	}
+
+	// Toggle sort
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m = next.(model)
+	if m.sortByWatts {
+		t.Error("expected sortByWatts=false after pressing s")
+	}
+
+	// Cycle theme
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	m = next.(model)
+	if m.themeIdx != 1 {
+		t.Errorf("themeIdx = %d, want 1", m.themeIdx)
+	}
+
+	// Pressing '+' in AUTO mode should surface a helpful hint
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'+'}})
+	m = next.(model)
+	if cmd != nil {
+		t.Error("did not expect a fan command in AUTO mode")
+	}
+	if !strings.Contains(m.fanErr, "MANUAL") {
+		t.Errorf("expected MANUAL hint in fanErr, got %q", m.fanErr)
+	}
+
+	// Switch to MANUAL via 'm' and execute the returned tea.Cmd
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	m = next.(model)
+	if cmd == nil {
+		t.Fatal("expected setFanCmd when pressing m")
+	}
+	next, _ = m.Update(cmd())
+	m = next.(model)
+	if m.snap.FanMode != "MANUAL" || m.fanErr != "" {
+		t.Errorf("expected MANUAL mode with cleared fanErr, got mode=%q err=%q", m.snap.FanMode, m.fanErr)
+	}
+
+	// Reset session stats
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m = next.(model)
+	if m.sessionPeakW != 0 || m.sessionSamples != 0 || len(m.samples60s) != 0 {
+		t.Error("expected session stats to reset after pressing r")
+	}
+}
+
+func TestVitalColorHelpers(t *testing.T) {
+	th := themes[0]
+	if cpuTempColor(50, th) != th.Green || cpuTempColor(65, th) != th.Yellow || cpuTempColor(80, th) != th.Red {
+		t.Error("unexpected cpuTempColor thresholds")
+	}
+	if ext5VColor(5.05, th) != th.Green || ext5VColor(4.90, th) != th.Yellow || ext5VColor(4.70, th) != th.Red {
+		t.Error("unexpected ext5VColor thresholds")
+	}
+}
