@@ -530,13 +530,12 @@ func (hr *HardwareReader) SetFan(mode string, pwmPct int) error {
 	hr.mu.Lock()
 	defer hr.mu.Unlock()
 
-	hr.FanMode = mode
-	hr.ManualPWMPct = pwmPct
-	if mode == "MANUAL" {
-		hr.fanTouched = true
-	}
-
 	if hr.DemoMode {
+		hr.FanMode = mode
+		hr.ManualPWMPct = pwmPct
+		if mode == "MANUAL" {
+			hr.fanTouched = true
+		}
 		return nil
 	}
 	if hr.FanPWMPath == "" {
@@ -561,6 +560,8 @@ func (hr *HardwareReader) SetFan(mode string, pwmPct int) error {
 				_ = os.WriteFile(curStatePath, b, 0644)
 			}
 		}
+		hr.FanMode = mode
+		hr.ManualPWMPct = pwmPct
 		return nil
 	}
 
@@ -568,11 +569,19 @@ func (hr *HardwareReader) SetFan(mode string, pwmPct int) error {
 		return err
 	}
 	raw255 := int(math.Round((float64(pwmPct) / 100.0) * 255.0))
-	return os.WriteFile(hr.FanPWMPath, []byte(fmt.Sprintf("%d\n", raw255)), 0644)
+	if err := os.WriteFile(hr.FanPWMPath, []byte(fmt.Sprintf("%d\n", raw255)), 0644); err != nil {
+		return err
+	}
+	hr.FanMode = mode
+	hr.ManualPWMPct = pwmPct
+	hr.fanTouched = true
+	return nil
 }
 
 func (hr *HardwareReader) runVcgencmd(args ...string) (string, error) {
-	out, err := exec.Command(hr.VcgencmdPath, args...).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, hr.VcgencmdPath, args...).Output()
 	return string(out), err
 }
 
@@ -1210,7 +1219,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			trimIdx++
 		}
 		if trimIdx > 0 {
-			m.samples60s = m.samples60s[trimIdx:]
+			n := copy(m.samples60s, m.samples60s[trimIdx:])
+			m.samples60s = m.samples60s[:n]
 		}
 
 		if w > m.sessionPeakW {
@@ -3610,34 +3620,37 @@ func main() {
 	stress := &stressRunner{}
 	defer stress.Stop()
 
+	var restoreOnce sync.Once
 	restoreOnExit := func() {
-		fanMode, _ := reader.FanState()
-		if reader.IsPi5 && !reader.DemoMode && (reader.FanTouched() || fanMode == "MANUAL") && !reader.KeepManualOnExit() {
-			if err := reader.SetFan("AUTO", 0); err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: failed to restore AUTO fan mode: %v\n", err)
-			}
-		}
-		switch reader.GovExitMode() {
-		case "keep":
-		case "ondemand":
-			if reader.IsPi5 && !reader.DemoMode {
-				if err := reader.SetGovernor("ondemand"); err != nil {
-					fmt.Fprintf(os.Stderr, "Warning: failed to set ondemand governor: %v\n", err)
+		restoreOnce.Do(func() {
+			fanMode, _ := reader.FanState()
+			if reader.IsPi5 && !reader.DemoMode && (reader.FanTouched() || fanMode == "MANUAL") && !reader.KeepManualOnExit() {
+				if err := reader.SetFan("AUTO", 0); err != nil {
+					fmt.Fprintf(os.Stderr, "Warning: failed to restore AUTO fan mode: %v\n", err)
 				}
 			}
-		default:
-			if govMod, initGov, curGov := reader.GovernorModified(); reader.IsPi5 && !reader.DemoMode && govMod {
-				if initGov != "" && initGov != curGov {
-					if err := reader.RestoreGovernor(); err != nil {
-						fmt.Fprintf(os.Stderr, "Warning: failed to restore %s governor: %v\n", initGov, err)
+			switch reader.GovExitMode() {
+			case "keep":
+			case "ondemand":
+				if reader.IsPi5 && !reader.DemoMode {
+					if err := reader.SetGovernor("ondemand"); err != nil {
+						fmt.Fprintf(os.Stderr, "Warning: failed to set ondemand governor: %v\n", err)
 					}
-				} else if def := reader.DefaultGovernor(); def != "" {
-					if err := reader.SetGovernor(def); err != nil {
-						fmt.Fprintf(os.Stderr, "Warning: failed to reset %s governor: %v\n", def, err)
+				}
+			default:
+				if govMod, initGov, curGov := reader.GovernorModified(); reader.IsPi5 && !reader.DemoMode && govMod {
+					if initGov != "" && initGov != curGov {
+						if err := reader.RestoreGovernor(); err != nil {
+							fmt.Fprintf(os.Stderr, "Warning: failed to restore %s governor: %v\n", initGov, err)
+						}
+					} else if def := reader.DefaultGovernor(); def != "" {
+						if err := reader.SetGovernor(def); err != nil {
+							fmt.Fprintf(os.Stderr, "Warning: failed to reset %s governor: %v\n", def, err)
+						}
 					}
 				}
 			}
-		}
+		})
 	}
 	defer func() {
 		if r := recover(); r != nil {
