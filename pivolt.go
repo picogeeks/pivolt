@@ -829,7 +829,14 @@ func (hr *HardwareReader) Read() (Snapshot, error) {
 
 	rails, ext5V := parseADC(adcOut)
 
-	cpuTemp, cpuTempOK := parseTemp(hr.runVcgencmd("measure_temp"))
+	var cpuTemp float64
+	var cpuTempOK bool
+	if b, err := os.ReadFile("/sys/class/thermal/thermal_zone0/temp"); err == nil {
+		cpuTemp, cpuTempOK = parseHwmonTempMilliC(string(b))
+	}
+	if !cpuTempOK {
+		cpuTemp, cpuTempOK = parseTemp(hr.runVcgencmd("measure_temp"))
+	}
 	pmicTemp, pmicTempOK := parseTemp(hr.runVcgencmd("measure_temp", "pmic"))
 
 	var throttled uint64
