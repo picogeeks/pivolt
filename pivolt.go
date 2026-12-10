@@ -8,12 +8,14 @@ import (
 	"math/rand"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -211,10 +213,11 @@ type HardwareReader struct {
 	FanPWMPath     string
 	FanRPMPath     string
 	CoolingDevPath string
-	FanMode        string
-	ManualPWMPct   int
-	fanTouched     bool
-	CurveSteps     []CurveStep
+	FanMode          string
+	ManualPWMPct     int
+	fanTouched       bool
+	keepManualOnExit bool
+	CurveSteps       []CurveStep
 	StartTime      time.Time
 }
 
@@ -349,8 +352,41 @@ func NewHardwareReader(forceDemo bool) *HardwareReader {
 				break
 			}
 		}
+
+		if !demo && hr.FanPWMPath != "" {
+			if mode, pwmPct, ok := detectFanState(hr.FanPWMPath); ok {
+				hr.FanMode = mode
+				hr.ManualPWMPct = pwmPct
+				hr.fanTouched = true
+			}
+		}
 	}
 	return hr
+}
+
+// detectFanState reads the current sysfs pwm1_enable and pwm1 state so PiVOLT
+// detects MANUAL mode and duty cycle persisted from a previous session.
+func detectFanState(pwmPath string) (string, int, bool) {
+	enablePath := filepath.Join(filepath.Dir(pwmPath), "pwm1_enable")
+	eb, err := os.ReadFile(enablePath)
+	if err != nil {
+		return "AUTO", 0, false
+	}
+	if strings.TrimSpace(string(eb)) != "1" {
+		return "AUTO", 0, false
+	}
+	pwmPct := 0
+	if pb, err := os.ReadFile(pwmPath); err == nil {
+		if raw, err := strconv.Atoi(strings.TrimSpace(string(pb))); err == nil {
+			pwmPct = int(math.Round((float64(raw) / 255.0) * 100.0))
+			if pwmPct < 0 {
+				pwmPct = 0
+			} else if pwmPct > 100 {
+				pwmPct = 100
+			}
+		}
+	}
+	return "MANUAL", pwmPct, true
 }
 
 // FanState returns the current fan mode and manual PWM percentage safely.
@@ -365,6 +401,20 @@ func (hr *HardwareReader) FanTouched() bool {
 	hr.mu.Lock()
 	defer hr.mu.Unlock()
 	return hr.fanTouched
+}
+
+// SetKeepManualOnExit records whether the user chose to keep MANUAL fan mode on exit.
+func (hr *HardwareReader) SetKeepManualOnExit(keep bool) {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+	hr.keepManualOnExit = keep
+}
+
+// KeepManualOnExit reports whether MANUAL fan mode should be preserved on exit.
+func (hr *HardwareReader) KeepManualOnExit() bool {
+	hr.mu.Lock()
+	defer hr.mu.Unlock()
+	return hr.keepManualOnExit
 }
 
 func (hr *HardwareReader) SetFan(mode string, pwmPct int) error {
@@ -627,9 +677,10 @@ type model struct {
 	sessionEnergyW float64
 	sessionStart   time.Time
 	sortByWatts    bool
-	paused         bool
-	showDemoNotice bool
-	themeIdx       int
+	paused          bool
+	showDemoNotice  bool
+	showQuitConfirm bool
+	themeIdx        int
 	themeToastExp  time.Time
 	tickCount      int
 	width          int
@@ -731,6 +782,28 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		key := strings.ToLower(msg.String())
+		if m.showQuitConfirm {
+			switch key {
+			case "a", "enter":
+				if m.reader != nil {
+					m.reader.SetKeepManualOnExit(false)
+				}
+				return m, tea.Quit
+			case "m":
+				if m.reader != nil {
+					m.reader.SetKeepManualOnExit(true)
+				}
+				return m, tea.Quit
+			case "esc", "c":
+				m.showQuitConfirm = false
+			case "ctrl+c":
+				if m.reader != nil {
+					m.reader.SetKeepManualOnExit(false)
+				}
+				return m, tea.Quit
+			}
+			return m, nil
+		}
 		if m.showDemoNotice {
 			switch key {
 			case "q", "ctrl+c":
@@ -741,7 +814,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		switch key {
-		case "q", "ctrl+c":
+		case "q":
+			if m.reader != nil {
+				if fanMode, _ := m.reader.FanState(); fanMode == "MANUAL" {
+					m.showQuitConfirm = true
+					return m, nil
+				}
+			}
+			return m, tea.Quit
+		case "ctrl+c":
+			if m.reader != nil {
+				m.reader.SetKeepManualOnExit(false)
+			}
 			return m, tea.Quit
 		case "p":
 			m.paused = !m.paused
@@ -840,22 +924,33 @@ func (m model) View() string {
 	if W < minDashboardW || H < minDashboardH {
 		return renderSizeNotice(W, H, minDashboardW, minDashboardH, th)
 	}
-	if m.showDemoNotice {
-		return renderUnsupportedNotice(W, H, th)
-	}
 	if m.err != nil {
 		return renderNotice(W, H,
 			fmt.Sprintf("Telemetry Error: %v\nEnsure vcgencmd is installed and user is in the 'video' group.\nPress [Q] to quit.", m.err),
 			th.Red)
 	}
 	if !m.hasSnap {
+		if m.showDemoNotice {
+			return fitBlock(lipgloss.Place(W, H, lipgloss.Center, lipgloss.Center, renderUnsupportedBox(W, th)), W, H)
+		}
 		return renderNotice(W, H, "Initializing PiVOLT telemetry...", th.Cyan)
 	}
 
+	var base string
 	if W >= 100 {
-		return m.viewWide(W, H, th)
+		base = m.viewWide(W, H, th)
+	} else {
+		base = m.viewStacked(W, H, th)
 	}
-	return m.viewStacked(W, H, th)
+
+	if m.showDemoNotice {
+		return overlayCentered(base, renderUnsupportedBox(W, th), W, H)
+	}
+	if m.showQuitConfirm {
+		_, manualPWM := m.reader.FanState()
+		return overlayCentered(base, renderQuitConfirmBox(W, manualPWM, th), W, H)
+	}
+	return base
 }
 
 func (m model) viewWide(W, H int, th Theme) string {
@@ -1157,7 +1252,47 @@ func renderNotice(W, H int, msg string, fg lipgloss.Color) string {
 	return lipgloss.Place(W, H, lipgloss.Center, lipgloss.Center, body)
 }
 
-func renderUnsupportedNotice(W, H int, th Theme) string {
+func overlayCentered(base, modal string, W, H int) string {
+	baseLines := strings.Split(fitBlock(base, W, H), "\n")
+	modalLines := strings.Split(modal, "\n")
+	modalH := len(modalLines)
+	modalW := 0
+	for _, ml := range modalLines {
+		if w := ansi.StringWidth(ml); w > modalW {
+			modalW = w
+		}
+	}
+
+	top := (H - modalH) / 2
+	if top < 0 {
+		top = 0
+	}
+	left := (W - modalW) / 2
+	if left < 0 {
+		left = 0
+	}
+
+	for i, mLine := range modalLines {
+		row := top + i
+		if row < 0 || row >= H {
+			continue
+		}
+		bLine := baseLines[row]
+		mw := ansi.StringWidth(mLine)
+		prefix := ansi.Cut(bLine, 0, left)
+		if pw := ansi.StringWidth(prefix); pw < left {
+			prefix += strings.Repeat(" ", left-pw)
+		}
+		suffix := ""
+		if rightStart := left + mw; rightStart < W {
+			suffix = ansi.Cut(bLine, rightStart, W)
+		}
+		baseLines[row] = fitLine(prefix+"\x1b[0m"+mLine+"\x1b[0m"+suffix, W)
+	}
+	return strings.Join(baseLines, "\n")
+}
+
+func renderUnsupportedBox(W int, th Theme) string {
 	boxW := 68
 	if W-4 < boxW {
 		boxW = W - 4
@@ -1177,14 +1312,45 @@ func renderUnsupportedNotice(W, H int, th Theme) string {
 		Render("Press [Enter] or [Space] to continue, or [Q] to quit.")
 
 	content := title + "\n\n" + body + "\n\n" + prompt
-	dialog := lipgloss.NewStyle().
+	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(th.Yellow).
 		Padding(1, 2).
 		Width(boxW).
 		Render(content)
+}
 
-	return fitBlock(lipgloss.Place(W, H, lipgloss.Center, lipgloss.Center, dialog), W, H)
+func renderQuitConfirmBox(W, manualPWM int, th Theme) string {
+	boxW := 68
+	if W-4 < boxW {
+		boxW = W - 4
+	}
+	if boxW < 30 {
+		boxW = W
+	}
+
+	title := lipgloss.NewStyle().Foreground(th.Peach).Bold(true).
+		Render("⚠ Manual Fan Mode Active")
+	body := lipgloss.NewStyle().Foreground(th.Text).Render(fmt.Sprintf(
+		"The fan is currently locked in MANUAL mode at %d%% PWM.\n"+
+			"Leaving it in MANUAL mode disables automatic thermal fan curve\n"+
+			"control after PiVOLT exits.\n\n"+
+			"How would you like to exit?",
+		manualPWM))
+	optAuto := lipgloss.NewStyle().Foreground(th.Green).Bold(true).
+		Render("[A] / [Enter]  Restore AUTO thermal curve & quit (Recommended)")
+	optManual := lipgloss.NewStyle().Foreground(th.Peach).Bold(true).
+		Render(fmt.Sprintf("[M]            Keep MANUAL (%d%% PWM) & quit", manualPWM))
+	optCancel := lipgloss.NewStyle().Foreground(th.Muted).
+		Render("[Esc]          Cancel and return to dashboard")
+
+	content := title + "\n\n" + body + "\n\n" + optAuto + "\n" + optManual + "\n" + optCancel
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(th.Peach).
+		Padding(1, 2).
+		Width(boxW).
+		Render(content)
 }
 
 // renderSizeNotice mirrors btop's "Terminal size too small" screen: a plain
@@ -2434,10 +2600,21 @@ func main() {
 	}
 
 	reader := NewHardwareReader(*demo)
-	defer func() {
-		if reader.IsPi5 && !reader.DemoMode && reader.FanTouched() {
-			_ = reader.SetFan("AUTO", 0)
+	restoreFan := func() {
+		fanMode, _ := reader.FanState()
+		if reader.IsPi5 && !reader.DemoMode && (reader.FanTouched() || fanMode == "MANUAL") && !reader.KeepManualOnExit() {
+			if err := reader.SetFan("AUTO", 0); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to restore AUTO fan mode: %v\n", err)
+			}
 		}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			reader.SetKeepManualOnExit(false)
+			restoreFan()
+			panic(r)
+		}
+		restoreFan()
 	}()
 
 	p := tea.NewProgram(
@@ -2450,6 +2627,17 @@ func main() {
 		},
 		tea.WithAltScreen(),
 	)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+	go func() {
+		if _, ok := <-sigCh; ok {
+			reader.SetKeepManualOnExit(false)
+			restoreFan()
+			p.Quit()
+		}
+	}()
 
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)

@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -518,5 +520,132 @@ func TestUnsupportedDeviceStartupDialog(t *testing.T) {
 	m = next.(model)
 	if m.showDemoNotice {
 		t.Error("expected Enter to dismiss the dialog")
+	}
+}
+
+func TestQuitConfirmInManualMode(t *testing.T) {
+	m := demoModel(100, 30)
+	_ = m.reader.SetFan("MANUAL", 75)
+
+	// Pressing 'q' in MANUAL mode opens the confirmation dialog instead of quitting
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	m = next.(model)
+	if !m.showQuitConfirm || cmd != nil {
+		t.Fatalf("expected quit confirm dialog, got showQuitConfirm=%v cmd=%v", m.showQuitConfirm, cmd)
+	}
+
+	out := m.View()
+	lines := strings.Split(out, "\n")
+	if len(lines) != 30 {
+		t.Fatalf("quit dialog height = %d, want 30", len(lines))
+	}
+	for i, line := range lines {
+		if w := ansi.StringWidth(line); w != 100 {
+			t.Fatalf("quit dialog line %d width = %d, want 100", i+1, w)
+		}
+	}
+	plain := ansi.Strip(out)
+	for _, want := range []string{"Manual Fan Mode Active", "75% PWM", "Restore AUTO", "Keep MANUAL"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("quit dialog missing %q:\n%s", want, plain)
+		}
+	}
+
+	// Esc cancels and returns to dashboard
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(model)
+	if m.showQuitConfirm || cmd != nil {
+		t.Fatal("expected Esc to cancel quit confirm")
+	}
+
+	// Re-open and choose 'm' (Keep MANUAL)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	m = next.(model)
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	m = next.(model)
+	if cmd == nil || !m.reader.KeepManualOnExit() {
+		t.Errorf("expected quit cmd and KeepManualOnExit=true, got cmd=%v keep=%v", cmd != nil, m.reader.KeepManualOnExit())
+	}
+
+	// Re-open and choose 'a' (Restore AUTO)
+	m.showQuitConfirm = true
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = next.(model)
+	if cmd == nil || m.reader.KeepManualOnExit() {
+		t.Errorf("expected quit cmd and KeepManualOnExit=false, got cmd=%v keep=%v", cmd != nil, m.reader.KeepManualOnExit())
+	}
+}
+
+func TestDialogOverlaysLiveDashboard(t *testing.T) {
+	m := demoModel(120, 40)
+	m.showQuitConfirm = true
+	plain := ansi.Strip(m.View())
+	if !strings.Contains(plain, "Manual Fan Mode Active") {
+		t.Error("expected quit dialog to be visible")
+	}
+	if !strings.Contains(plain, "PMIC POWER RAILS") {
+		t.Error("expected live dashboard to remain visible behind the modal overlay")
+	}
+}
+
+func TestDetectFanState(t *testing.T) {
+	dir := t.TempDir()
+	pwmPath := filepath.Join(dir, "pwm1")
+	enablePath := filepath.Join(dir, "pwm1_enable")
+
+	if err := os.WriteFile(enablePath, []byte("1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pwmPath, []byte("191\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mode, pct, ok := detectFanState(pwmPath)
+	if !ok || mode != "MANUAL" || pct != 75 {
+		t.Errorf("got (%q, %d, %v), want (\"MANUAL\", 75, true)", mode, pct, ok)
+	}
+
+	if err := os.WriteFile(enablePath, []byte("2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mode, _, ok = detectFanState(pwmPath)
+	if ok || mode != "AUTO" {
+		t.Errorf("got (%q, %v), want (\"AUTO\", false)", mode, ok)
+	}
+}
+
+func TestRestoreAutoWhenStartedInManualMode(t *testing.T) {
+	dir := t.TempDir()
+	pwmPath := filepath.Join(dir, "pwm1")
+	enablePath := filepath.Join(dir, "pwm1_enable")
+	if err := os.WriteFile(enablePath, []byte("1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pwmPath, []byte("191\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	mode, pct, ok := detectFanState(pwmPath)
+	if !ok {
+		t.Fatal("expected detectFanState to detect MANUAL mode")
+	}
+	reader := &HardwareReader{
+		IsPi5:        true,
+		FanPWMPath:   pwmPath,
+		FanMode:      mode,
+		ManualPWMPct: pct,
+		fanTouched:   true,
+	}
+	m := model{reader: reader, showQuitConfirm: true}
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = next.(model)
+	if cmd == nil || reader.KeepManualOnExit() {
+		t.Fatalf("expected quit cmd and KeepManualOnExit=false")
+	}
+	if err := reader.SetFan("AUTO", 0); err != nil {
+		t.Fatalf("SetFan AUTO failed: %v", err)
+	}
+	eb, _ := os.ReadFile(enablePath)
+	if strings.TrimSpace(string(eb)) != "2" {
+		t.Errorf("pwm1_enable = %q, want \"2\"", strings.TrimSpace(string(eb)))
 	}
 }
