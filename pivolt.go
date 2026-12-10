@@ -2269,14 +2269,23 @@ func (m model) vitalsColumn(w int, th Theme) []string {
 			pmicShort = fmt.Sprintf("%.0f°", snap.PMICTemp)
 		}
 		nvmeColor := nvmeTempColor(snap.NVMeTemp, th)
-		tempsLine = truncateWidth(
-			lipgloss.NewStyle().Foreground(cpuColor).Bold(true).Render(cpuShort)+
-				muted("/")+
-				lipgloss.NewStyle().Foreground(pmicColor).Bold(true).Render(pmicShort)+
-				muted(" • NVMe ")+
-				lipgloss.NewStyle().Foreground(nvmeColor).Bold(true).Render(fmt.Sprintf("%.0f°C", snap.NVMeTemp)),
-			valW,
-		)
+		if valW < 20 {
+			tempsLine = truncateWidth(
+				muted("C")+lipgloss.NewStyle().Foreground(cpuColor).Bold(true).Render(cpuShort)+
+					muted(" P")+lipgloss.NewStyle().Foreground(pmicColor).Bold(true).Render(pmicShort)+
+					muted(" N")+lipgloss.NewStyle().Foreground(nvmeColor).Bold(true).Render(fmt.Sprintf("%.0f°", snap.NVMeTemp)),
+				valW,
+			)
+		} else {
+			tempsLine = truncateWidth(
+				lipgloss.NewStyle().Foreground(cpuColor).Bold(true).Render(cpuShort)+
+					muted("/")+
+					lipgloss.NewStyle().Foreground(pmicColor).Bold(true).Render(pmicShort)+
+					muted(" • NVMe ")+
+					lipgloss.NewStyle().Foreground(nvmeColor).Bold(true).Render(fmt.Sprintf("%.0f°C", snap.NVMeTemp)),
+				valW,
+			)
+		}
 	} else {
 		cpuPrefix := "CPU "
 		if valW < 24 || (snap.NVMeTempOK && valW < 38) {

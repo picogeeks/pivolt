@@ -504,6 +504,10 @@ func TestNVMeAndPCIeVisibility(t *testing.T) {
 	if !strings.Contains(col, "Gen 3") || !strings.Contains(col, "NVMe 58.4°C") {
 		t.Errorf("vitalsColumn missing NVMe/PCIe info: %q", col)
 	}
+	narrowCol := ansi.Strip(strings.Join(m.vitalsColumn(22, themes[0]), "\n"))
+	if !strings.Contains(narrowCol, "N58°") {
+		t.Errorf("narrow vitalsColumn missing compact NVMe temp N58°: %q", narrowCol)
+	}
 	view := ansi.Strip(m.View())
 	if !strings.Contains(view, "Gen 3") || !strings.Contains(view, "NVMe") {
 		t.Errorf("View() missing NVMe/PCIe info")
