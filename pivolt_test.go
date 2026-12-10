@@ -664,8 +664,8 @@ func TestGovernorSwitcher(t *testing.T) {
 	m.showQuitConfirm = true
 	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
 	m = next.(model)
-	if cmd == nil || !m.reader.KeepGovOnExit() {
-		t.Errorf("expected KeepGovOnExit=true and quit cmd on 'k'")
+	if cmd == nil || m.reader.GovExitMode() != "keep" {
+		t.Errorf("expected GovExitMode='keep' and quit cmd on 'k'")
 	}
 
 	if err := m.reader.RestoreGovernor(); err != nil {

@@ -690,7 +690,7 @@ func (hr *HardwareReader) CycleGovernor(current string) (string, error) {
 		next := nextGovernor(hr.DemoGov, preferredGovernors)
 		hr.DemoGov = next
 		hr.CurrentGov = next
-		hr.govTouched = true
+		hr.govTouched = next != hr.InitialGov
 		return next, nil
 	}
 	if hr.GovPath == "" || len(hr.AvailGovs) == 0 {
@@ -704,7 +704,7 @@ func (hr *HardwareReader) CycleGovernor(current string) (string, error) {
 		return "", err
 	}
 	hr.CurrentGov = next
-	hr.govTouched = true
+	hr.govTouched = next != hr.InitialGov
 	return next, nil
 }
 
@@ -748,22 +748,6 @@ func (hr *HardwareReader) GovernorModified() (bool, string, string) {
 		}
 	}
 	return false, hr.InitialGov, hr.CurrentGov
-}
-
-func (hr *HardwareReader) SetKeepGovOnExit(keep bool) {
-	hr.mu.Lock()
-	if keep {
-		hr.govExitMode = "keep"
-	} else {
-		hr.govExitMode = "restore"
-	}
-	hr.mu.Unlock()
-}
-
-func (hr *HardwareReader) KeepGovOnExit() bool {
-	hr.mu.Lock()
-	defer hr.mu.Unlock()
-	return hr.govExitMode == "keep"
 }
 
 func (hr *HardwareReader) SetGovExitMode(mode string) {
@@ -1322,7 +1306,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.stress.Stop()
 			if m.reader != nil {
 				m.reader.SetKeepManualOnExit(false)
-				m.reader.SetKeepGovOnExit(false)
+				m.reader.SetGovExitMode("restore")
 			}
 			return m, tea.Quit
 		case "b":
@@ -3664,7 +3648,7 @@ func main() {
 	defer func() {
 		if r := recover(); r != nil {
 			reader.SetKeepManualOnExit(false)
-			reader.SetKeepGovOnExit(false)
+			reader.SetGovExitMode("restore")
 			restoreOnExit()
 			panic(r)
 		}
@@ -3691,7 +3675,7 @@ func main() {
 		if _, ok := <-sigCh; ok {
 			stress.Stop()
 			reader.SetKeepManualOnExit(false)
-			reader.SetKeepGovOnExit(false)
+			reader.SetGovExitMode("restore")
 			restoreOnExit()
 			p.Quit()
 		}
