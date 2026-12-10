@@ -18,6 +18,9 @@ Real-time **Raspberry Pi 5** power telemetry and PWM active-cooler fan control i
 # Run locally with simulated telemetry
 go run pivolt.go --demo
 
+# Preview 3A PSU cap and historical throttle warnings in demo mode
+go run pivolt.go --demo --demo-warn
+
 # Run with a custom polling interval (minimum 100ms)
 go run pivolt.go --demo --interval 250ms
 

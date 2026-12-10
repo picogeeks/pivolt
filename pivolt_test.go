@@ -429,6 +429,13 @@ func TestUSBPDMaxCurrent(t *testing.T) {
 	if got := ansi.Strip(renderExt5V("5V ", 5.05, 0, th)); got != "5V 5.05V" {
 		t.Errorf("0mA: got %q, want %q", got, "5V 5.05V")
 	}
+
+	r := &HardwareReader{DemoMode: true, DemoWarn: true, CurveSteps: readPi5ThermalCurve(), StartTime: time.Now()}
+	warnSnap := r.readSimulated("AUTO", 0)
+	if warnSnap.MaxCurrentMA != 3000 || warnSnap.ThrottledRaw != 0x50000 {
+		t.Errorf("DemoWarn snapshot = (MaxCurrentMA=%d, ThrottledRaw=0x%x), want (3000, 0x50000)",
+			warnSnap.MaxCurrentMA, warnSnap.ThrottledRaw)
+	}
 }
 
 func TestClockParsingAndFormatting(t *testing.T) {
@@ -528,7 +535,7 @@ func TestStressToggleAndBadge(t *testing.T) {
 	if !strings.Contains(badges, "STRESS TEST") {
 		t.Errorf("expected STRESS TEST badge pill, got %q", badges)
 	}
-	footer := ansi.Strip(renderFooter(76, true, false, "schedutil", themes[0]))
+	footer := ansi.Strip(renderFooter(76, true, false, "schedutil", "ondemand", themes[0]))
 	if !strings.Contains(footer, "Stress Test") {
 		t.Errorf("expected Stress Test button in small-screen footer, got %q", footer)
 	}
@@ -625,9 +632,13 @@ func TestGovernorSwitcher(t *testing.T) {
 		t.Errorf("CPUGovernor after 'g' = %q, want powersave", m.snap.CPUGovernor)
 	}
 
-	footer := ansi.Strip(renderFooter(160, true, false, m.snap.CPUGovernor, themes[0]))
+	footer := ansi.Strip(renderFooter(160, true, false, m.snap.CPUGovernor, "ondemand", themes[0]))
 	if !strings.Contains(footer, "Gov: powersave") {
 		t.Errorf("expected 'Gov: powersave' in footer, got %q", footer)
+	}
+	defaultFooter := ansi.Strip(renderFooter(180, true, false, "ondemand", "ondemand", themes[0]))
+	if !strings.Contains(defaultFooter, "Gov: ondemand (default)") {
+		t.Errorf("expected 'Gov: ondemand (default)' in wide footer, got %q", defaultFooter)
 	}
 
 	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})

@@ -235,6 +235,7 @@ type HardwareReader struct {
 	govTouched     bool
 	govExitMode    string
 	DemoGov        string
+	DemoWarn       bool
 	FanMode        string
 	ManualPWMPct     int
 	fanTouched       bool
@@ -983,13 +984,22 @@ func (hr *HardwareReader) readSimulated(fanMode string, manualPWM int) Snapshot 
 		})
 	}
 
+	maxCurrentMA := 5000
+	var throttledRaw uint64
+	ext5V := 5.12 - 0.14*load + (rand.Float64()-0.5)*0.01
+	if hr.DemoWarn {
+		maxCurrentMA = 3000
+		throttledRaw = 0x50000
+		ext5V = 4.92 - 0.14*load + (rand.Float64()-0.5)*0.01
+	}
+
 	return Snapshot{
 		Timestamp:    time.Now(),
 		BoardModel:   hr.BoardModel,
 		IsDemo:       true,
 		Rails:        rails,
-		Ext5V:        5.12 - 0.14*load + (rand.Float64()-0.5)*0.01,
-		MaxCurrentMA: 5000,
+		Ext5V:        ext5V,
+		MaxCurrentMA: maxCurrentMA,
 		ARMFreqHz:    simARMFreq,
 		V3DFreqHz:    uint64((500 + 410*load) * 1e6),
 		CPUGovernor:  demoGov,
@@ -1000,7 +1010,7 @@ func (hr *HardwareReader) readSimulated(fanMode string, manualPWM int) Snapshot 
 		NVMeTemp:     41.0 + 18.0*load,
 		NVMeTempOK:   true,
 		PCIeGen:      "Gen 3",
-		ThrottledRaw: 0,
+		ThrottledRaw: throttledRaw,
 		FanRPM:       fanRPM,
 		FanPWMPct:    fanPWM,
 		FanMode:      fanMode,
@@ -1521,7 +1531,11 @@ func (m model) viewWide(W, H int, th Theme) string {
 	fan := panel(m.fanContent(rightW-4, top-2, th), rightW, top, border(th.Cyan))
 	power := panel(m.powerContent(leftW-4, bottom-2, th), leftW, bottom, border(th.Accent))
 	rails := panel(m.renderRailsContent(rightW-4, bottom-2, th), rightW, bottom, border(th.Primary))
-	footer := renderFooter(usableW, m.sortByWatts, m.showRailVA, m.snap.CPUGovernor, th)
+	defaultGov := ""
+	if m.reader != nil {
+		defaultGov = m.reader.DefaultGovernor()
+	}
+	footer := renderFooter(usableW, m.sortByWatts, m.showRailVA, m.snap.CPUGovernor, defaultGov, th)
 
 	topRow := lipgloss.JoinHorizontal(lipgloss.Top, header, " ", fan)
 	bottomRow := lipgloss.JoinHorizontal(lipgloss.Top, power, " ", rails)
@@ -1584,7 +1598,11 @@ func (m model) viewStacked(W, H int, th Theme) string {
 	rails := panel(stripTitleGap(m.renderRailsContent(W-4, heights[3]-1, th)), W, heights[3], border(th.Primary))
 
 	// Keep the keybind row aligned with the panel content (border + padding).
-	footer := "  " + renderFooter(W-2, m.sortByWatts, m.showRailVA, m.snap.CPUGovernor, th)
+	defaultGov := ""
+	if m.reader != nil {
+		defaultGov = m.reader.DefaultGovernor()
+	}
+	footer := "  " + renderFooter(W-2, m.sortByWatts, m.showRailVA, m.snap.CPUGovernor, defaultGov, th)
 
 	blocks := []string{header, fan, power, rails}
 	if gap > 0 {
@@ -2181,14 +2199,25 @@ func (m model) badgePills(th Theme) []string {
 				Render("⚠ "+m.govErr))
 		} else if m.snap.CPUGovernor != "" {
 			badges = append(badges, lipgloss.NewStyle().
-				Background(th.Green).
+				Background(governorColor(m.snap.CPUGovernor, th)).
 				Foreground(th.Bg).
 				Bold(true).
 				Padding(0, 1).
-				Render("⚙ "+m.snap.CPUGovernor))
+				Render("GOV: "+m.snap.CPUGovernor))
 		}
 	}
 	return badges
+}
+
+func governorColor(gov string, th Theme) lipgloss.Color {
+	switch gov {
+	case "powersave":
+		return th.Cyan
+	case "performance":
+		return th.Peach
+	default:
+		return th.Green
+	}
 }
 
 func formatFreqHz(hz uint64) string {
@@ -3195,7 +3224,7 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 
 // --- Footer ---
 
-func renderFooter(w int, sortByWatts, showRailVA bool, governor string, th Theme) string {
+func renderFooter(w int, sortByWatts, showRailVA bool, governor, defaultGov string, th Theme) string {
 	if w <= 0 {
 		return ""
 	}
@@ -3210,17 +3239,22 @@ func renderFooter(w int, sortByWatts, showRailVA bool, governor string, th Theme
 	govLabel := "Gov"
 	if governor != "" {
 		govLabel = "Gov: " + governor
+		if defaultGov != "" && governor == defaultGov {
+			govLabel += " (default)"
+		}
 	}
 	pill := func(k, desc string, c lipgloss.Color) string {
 		return lipgloss.NewStyle().Background(c).Foreground(th.Bg).Bold(true).Render(" "+k+" ") +
 			lipgloss.NewStyle().Foreground(th.Text).Render(" "+desc+"  ")
 	}
 
+	govColor := governorColor(governor, th)
+
 	full := pill("Q", "Quit", th.Red) +
 		pill("M", "Fan Mode", th.Green) +
 		pill("+/-", "PWM", th.Peach) +
 		pill("B", "Stress Test", th.Peach) +
-		pill("G", govLabel, th.Green) +
+		pill("G", govLabel, govColor) +
 		pill("T", "Theme", th.Accent) +
 		pill("S", "Sort: "+sortLabel, th.Primary) +
 		pill("V", "Rails: "+railLabel, th.Cyan) +
@@ -3234,7 +3268,7 @@ func renderFooter(w int, sortByWatts, showRailVA bool, governor string, th Theme
 		pill("M", "Fan Mode", th.Green) +
 		pill("+/-", "pwm", th.Peach) +
 		pill("B", "Stress Test", th.Peach) +
-		pill("G", "gov", th.Green) +
+		pill("G", "gov", govColor) +
 		pill("T", "theme", th.Accent) +
 		pill("S", "sort", th.Primary) +
 		pill("V", "V/A", th.Cyan) +
@@ -3247,7 +3281,7 @@ func renderFooter(w int, sortByWatts, showRailVA bool, governor string, th Theme
 	tiny := pill("Q", "quit", th.Red) +
 		pill("M", "Fan Mode", th.Green) +
 		pill("B", "Stress Test", th.Peach) +
-		pill("G", "gov", th.Green) +
+		pill("G", "gov", govColor) +
 		pill("V", "V/A", th.Cyan) +
 		pill("T", "theme", th.Accent) +
 		pill("P", "pause", th.Yellow)
@@ -3573,6 +3607,7 @@ func (l *csvLogger) Close() error {
 func main() {
 	interval := flag.Duration("interval", 500*time.Millisecond, "Telemetry refresh interval")
 	demo := flag.Bool("demo", false, "Force simulated Pi 5 telemetry")
+	demoWarn := flag.Bool("demo-warn", false, "Simulate 3A PSU cap and historical throttle warnings in demo mode")
 	jsonOut := flag.Bool("json", false, "Print a single telemetry snapshot as JSON and exit")
 	logPath := flag.String("log", "", "Stream telemetry snapshots to a CSV file")
 	flag.Parse()
@@ -3584,6 +3619,7 @@ func main() {
 	}
 
 	reader := NewHardwareReader(*demo)
+	reader.DemoWarn = *demoWarn
 	if *jsonOut {
 		snap, err := reader.Read()
 		if err != nil {
