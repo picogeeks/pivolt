@@ -28,7 +28,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const appVersion = "v0.2.2"
+const appVersion = "v0.2.3"
 
 // --- Color Themes ---
 
@@ -3267,7 +3267,7 @@ func renderFooter(w int, sortByWatts, showRailVA bool, governor, defaultGov stri
 		}
 	}
 	pill := func(k, desc string, c lipgloss.Color) string {
-		return lipgloss.NewStyle().Background(c).Foreground(th.Bg).Bold(true).Render(" "+k+" ") +
+		return lipgloss.NewStyle().Foreground(c).Bold(true).Render("["+k+"]") +
 			lipgloss.NewStyle().Foreground(th.Text).Render(" "+desc+"  ")
 	}
 
