@@ -38,7 +38,8 @@ pivolt --demo      # Preview with simulated Pi 5 telemetry anywhere
 - ⚙️ **On-the-Fly CPU Governor Tuning:** Cycle CPU governors (`ondemand`, `schedutil`, `powersave`, `performance`) with `G` to balance idle power draw against peak throughput.
 - 💾 **NVMe Thermals & PCIe Link Speed:** Auto-detects attached NVMe SSDs to report controller temperature and negotiated PCIe link generation (`Gen 2` vs. `Gen 3`).
 - 🔥 **Built-In Stress Test:** Load all Cortex-A76 cores (`B`) to test cooling curves and power stability without needing `stress-ng`.
-- 📐 **Fully Responsive TUI & Themes:** Adapts seamlessly from wide multi-column dashboards down to compact `80×24` SSH windows, with 6 switchable color themes (`T`).
+- 📐 **Fully Responsive TUI:** Adapts seamlessly from wide multi-column dashboards down to compact `80×24` SSH windows.
+- 🎨 **Prebuilt Color Themes:** Cycle instantly with `T` across built-in themes including **Tokyo Night**, **Catppuccin Mocha**, **Raspberry Pi**, **Dracula**, **Nord**, **Gruvbox Dark**, and more.
 - 🚀 **Zero External Dependencies:** Ships as a single static binary with no runtime dependencies — complete with `--json`, `--log` CSV export, and `--demo` flags.
 
 ## Installation
