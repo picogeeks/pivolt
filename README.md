@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/pivolt-logo.svg" alt="PiVOLT" width="430" />
+<img src="assets/pivolt-logo.png" alt="PiVOLT" width="430" />
 
 [![Release](https://img.shields.io/github/v/release/picogeeks/pivolt?style=flat-square&color=89b4fa)](https://github.com/picogeeks/pivolt/releases/latest)
 [![Release CI](https://img.shields.io/github/actions/workflow/status/picogeeks/pivolt/release.yml?branch=main&label=release%20ci&style=flat-square)](https://github.com/picogeeks/pivolt/actions/workflows/release.yml)
