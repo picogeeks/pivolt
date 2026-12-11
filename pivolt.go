@@ -28,7 +28,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const appVersion = "v0.2.4"
+const appVersion = "v0.3.0"
 
 // --- Color Themes ---
 

@@ -18,6 +18,48 @@ Real-time **Raspberry Pi 5** power telemetry and PWM active-cooler fan control i
 - **Responsive Layout & Themes:** Automatically adapts between wide (2x2 grid, `>=100` cols) and stacked (`80–99` cols) layouts with 6 built-in color themes.
 - **Demo Mode:** Automatic fallback (or `--demo` flag) with simulated Pi 5 telemetry for macOS/Linux development workstations.
 
+## Installation
+
+### Quick Install (Linux / macOS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/picogeeks/pivolt/main/install.sh | sh
+```
+
+Optional environment variables:
+- `PIVOLT_VERSION=v0.3.0` — install a specific release tag
+- `INSTALL_DIR=$HOME/.local/bin` — install without `sudo`
+
+### Prebuilt Binary
+
+Download the archive for your platform from [GitHub Releases](https://github.com/picogeeks/pivolt/releases/latest) (e.g. `pivolt_linux_arm64.tar.gz` for Raspberry Pi 5):
+
+```bash
+curl -fsSLO https://github.com/picogeeks/pivolt/releases/latest/download/pivolt_linux_arm64.tar.gz
+tar -xzf pivolt_linux_arm64.tar.gz pivolt
+chmod +x pivolt
+sudo mv pivolt /usr/local/bin/
+```
+
+### `go install`
+
+Requires Go `1.26+`:
+
+```bash
+go install github.com/picogeeks/pivolt@latest
+```
+
+Make sure `$(go env GOPATH)/bin` is in your `PATH`. On Raspberry Pi 5, run with `sudo "$(command -v pivolt)"` when controlling fan PWM or CPU governors.
+
+### Build from Source
+
+```bash
+git clone https://github.com/picogeeks/pivolt.git
+cd pivolt
+CGO_ENABLED=0 go build -ldflags="-s -w" -o pivolt pivolt.go
+sudo mv pivolt /usr/local/bin/
+```
+
 ## Build & Run
 
 ```bash

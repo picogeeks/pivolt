@@ -1,4 +1,4 @@
-module pivolt
+module github.com/picogeeks/pivolt
 
 go 1.26.8
 
