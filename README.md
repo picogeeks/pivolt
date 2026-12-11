@@ -1,4 +1,6 @@
-# PiVOLT (`pivolt`)
+<div align="center">
+
+<img src="assets/pivolt-logo.svg" alt="PiVOLT" width="430" />
 
 [![Release](https://img.shields.io/github/v/release/picogeeks/pivolt?style=flat-square&color=89b4fa)](https://github.com/picogeeks/pivolt/releases/latest)
 [![Release CI](https://img.shields.io/github/actions/workflow/status/picogeeks/pivolt/release.yml?branch=main&label=release%20ci&style=flat-square)](https://github.com/picogeeks/pivolt/actions/workflows/release.yml)
@@ -7,6 +9,8 @@
 [![License](https://img.shields.io/github/license/picogeeks/pivolt?style=flat-square&color=a6e3a1)](LICENSE)
 
 Real-time power telemetry, thermal diagnostics, and PWM fan control for **Raspberry Pi 5** — packaged in a standalone Go terminal UI.
+
+</div>
 
 ## Quick Start
 

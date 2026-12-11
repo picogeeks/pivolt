@@ -28,7 +28,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const appVersion = "v0.3.1"
+const appVersion = "v0.4.0"
 
 // --- Color Themes ---
 
@@ -2381,7 +2381,7 @@ func (m model) brandLine(w int, th Theme) string {
 	}
 	left := lipgloss.NewStyle().Foreground(pinkHex).Bold(true).Render("P") +
 		lipgloss.NewStyle().Foreground(iColor).Bold(true).Render("i") +
-		lipgloss.NewStyle().Foreground(pinkHex).Bold(true).Render("VOLT") +
+		lipgloss.NewStyle().Foreground(greenHex).Bold(true).Render("VOLT") +
 		lipgloss.NewStyle().Foreground(th.Muted).Render(" "+appVersion)
 	for _, b := range m.badgePills(th) {
 		left += " " + b
