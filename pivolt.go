@@ -2027,14 +2027,12 @@ func (m model) headerContent(w, h int, th Theme) string {
 	logoRows, logoW := buildLogoRows(m.tickCount, th)
 	badges := strings.Join(m.badgePills(th), " ")
 	meta := m.metaLine(th)
+	ver := lipgloss.NewStyle().Foreground(th.Muted).Bold(true).Render(appVersion)
+	metaWithVer := spreadLine(meta, ver, logoW)
 
-	combined := meta
+	combined := metaWithVer
 	if badges != "" {
-		if combined != "" {
-			combined += "  " + badges
-		} else {
-			combined = badges
-		}
+		combined = meta + "  " + badges + "  " + ver
 	}
 	appendMeta := func(lines []string) []string {
 		if len(lines) >= h {
@@ -2053,8 +2051,9 @@ func (m model) headerContent(w, h int, th Theme) string {
 		brand := append([]string{}, logoRows...)
 		brandW := logoW
 
-		// Use the row(s) under the logo for the live badges and attribution.
-		// Prefer one combined row, then fall back to whichever fits.
+		// Use the row(s) under the logo for the live badges, attribution, and version.
+		// If there are two free rows (h >= 6) and badges are active, keep attribution+version
+		// on one row and badges on the next; otherwise combine or fall back to what fits.
 		tryAppend := func(candidate string) bool {
 			if candidate == "" || len(brand) >= h {
 				return false
@@ -2071,8 +2070,16 @@ func (m model) headerContent(w, h int, th Theme) string {
 			brandW = nextW
 			return true
 		}
-		if !tryAppend(combined) && !tryAppend(badges) {
-			tryAppend(meta)
+		if badges != "" && len(brand)+2 <= h && tryAppend(metaWithVer) {
+			tryAppend(badges)
+		} else if !tryAppend(combined) {
+			if badges != "" {
+				if !tryAppend(spreadLine(badges, ver, logoW)) {
+					tryAppend(badges)
+				}
+			} else {
+				tryAppend(metaWithVer)
+			}
 		}
 
 		if w >= brandW+3+18 {
@@ -2110,7 +2117,6 @@ func buildLogoRows(tick int, th Theme) ([]string, int) {
 	piStyle := lipgloss.NewStyle().Foreground(pinkHex).Bold(true)
 	iStyle := lipgloss.NewStyle().Foreground(iColor).Bold(true)
 	voltStyle := lipgloss.NewStyle().Foreground(greenHex).Bold(true)
-	verStyle := lipgloss.NewStyle().Foreground(th.Muted).Bold(true)
 
 	// Heavy display wordmark (figlet "Chunky"). The art is sliced at the exact
 	// letter boundaries so "Pi" stays pink and "VOLT" green while the whole i
@@ -2132,7 +2138,6 @@ func buildLogoRows(tick int, th Theme) ([]string, int) {
 		}
 		rows = append(rows, row.String())
 	}
-	rows[len(rows)-1] += verStyle.Render(" " + appVersion)
 
 	width := 0
 	for _, r := range rows {

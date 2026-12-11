@@ -241,13 +241,32 @@ func TestLogoIsBoldWordmark(t *testing.T) {
 	if baseW != 42 {
 		t.Errorf("logo base width %d, want 42", baseW)
 	}
-	for i := 0; i < len(rows)-1; i++ {
+	for i := 0; i < len(rows); i++ {
 		if got := ansi.StringWidth(rows[i]); got != baseW {
 			t.Errorf("logo row %d width %d, want %d", i, got, baseW)
 		}
 	}
-	if width <= baseW {
-		t.Errorf("logo width %d should include the appended version", width)
+	if width != baseW {
+		t.Errorf("logo width %d, want %d", width, baseW)
+	}
+}
+
+func TestHeaderPlacesVersionOnMetaLine(t *testing.T) {
+	m := demoModel(120, 30)
+	m.snap.IsDemo = false
+	hdr := ansi.Strip(m.headerContent(70, 5, themes[0]))
+	lines := strings.Split(hdr, "\n")
+	if len(lines) < 5 {
+		t.Fatalf("expected at least 5 header lines, got %d", len(lines))
+	}
+	if strings.Contains(lines[3], appVersion) {
+		t.Errorf("logo row 4 should not contain version: %q", lines[3])
+	}
+	if !strings.Contains(lines[4], "picogeeks.com") || !strings.Contains(lines[4], appVersion) {
+		t.Errorf("meta row should contain both attribution and version: %q", lines[4])
+	}
+	if !strings.Contains(lines[4], "picogeeks.com  ") {
+		t.Errorf("version should be spaced away from picogeeks.com: %q", lines[4])
 	}
 }
 
