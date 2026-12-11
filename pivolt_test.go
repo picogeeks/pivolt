@@ -1117,3 +1117,28 @@ func TestTrendHistoryOutlasts60sWindow(t *testing.T) {
 		t.Errorf("trendHistory should retain 200 samples, got %d", len(m.trendHistory))
 	}
 }
+
+func TestCurveLinesFollowsActualPWMDuringHysteresis(t *testing.T) {
+	m := demoModel(120, 30)
+	m.snap.IsDemo = false
+	m.snap.HasFanPWM = true
+	m.snap.FanMode = "AUTO"
+	m.snap.CPUTempOK = true
+	m.snap.CPUTemp = 58.0 // below 60°C trip point
+	m.snap.FanPWMPct = 49 // still at 50% step (125/255) due to hysteresis
+
+	if got := activeCurveStep(m.snap); got != 2 {
+		t.Errorf("AUTO 49%% PWM at 58°C: activeCurveStep = %d, want 2 (60°C:50%%)", got)
+	}
+
+	m.snap.FanPWMPct = 29
+	if got := activeCurveStep(m.snap); got != 1 {
+		t.Errorf("AUTO 29%% PWM at 58°C: activeCurveStep = %d, want 1 (50°C:30%%)", got)
+	}
+
+	m.snap.FanMode = "MANUAL"
+	m.snap.FanPWMPct = 50
+	if got := activeCurveStep(m.snap); got != -1 {
+		t.Errorf("MANUAL mode: activeCurveStep = %d, want -1", got)
+	}
+}

@@ -28,7 +28,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const appVersion = "v0.2.1"
+const appVersion = "v0.2.2"
 
 // --- Color Themes ---
 
@@ -2733,20 +2733,46 @@ func (m model) fanContent(w, h int, th Theme) string {
 	return strings.Join(lines, "\n")
 }
 
+func activeCurveStep(snap Snapshot) int {
+	if snap.FanMode != "AUTO" {
+		return -1
+	}
+	steps := snap.CurveSteps
+	if snap.HasFanPWM || snap.IsDemo {
+		bestIdx := -1
+		bestDiff := 6 // match within ±5% (e.g. 29% -> 30%, 98% -> 100%)
+		for i, st := range steps {
+			diff := snap.FanPWMPct - st.DutyPct
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < bestDiff {
+				bestDiff = diff
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 {
+			return bestIdx
+		}
+	}
+	if snap.CPUTempOK {
+		activeIdx := 0
+		for i, st := range steps {
+			if snap.CPUTemp >= st.MinTemp {
+				activeIdx = i
+			}
+		}
+		return activeIdx
+	}
+	return -1
+}
+
 func (m model) curveLines(w, maxLines int, th Theme) []string {
 	if maxLines <= 0 || len(m.snap.CurveSteps) == 0 {
 		return nil
 	}
 	steps := m.snap.CurveSteps
-	activeIdx := -1
-	if m.snap.CPUTempOK {
-		activeIdx = 0
-		for i, st := range steps {
-			if m.snap.CPUTemp >= st.MinTemp {
-				activeIdx = i
-			}
-		}
-	}
+	activeIdx := activeCurveStep(m.snap)
 	isAuto := m.snap.FanMode == "AUTO"
 
 	build := func(compact bool) []string {
