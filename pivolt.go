@@ -28,7 +28,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const appVersion = "v0.2.0"
+const appVersion = "v0.2.1"
 
 // --- Color Themes ---
 
@@ -1108,6 +1108,8 @@ func (s *stressRunner) Stop() {
 	s.active = false
 }
 
+const maxTrendHistory = 512
+
 type model struct {
 	reader         *HardwareReader
 	stress         *stressRunner
@@ -1119,6 +1121,7 @@ type model struct {
 	err            error
 	fanErr         string
 	samples60s     []TimedSample
+	trendHistory   []float64
 	sessionPeakW   float64
 	sessionSumW    float64
 	sessionSamples int
@@ -1214,6 +1217,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if trimIdx > 0 {
 			n := copy(m.samples60s, m.samples60s[trimIdx:])
 			m.samples60s = m.samples60s[:n]
+		}
+		m.trendHistory = append(m.trendHistory, w)
+		if len(m.trendHistory) > maxTrendHistory {
+			n := copy(m.trendHistory, m.trendHistory[len(m.trendHistory)-maxTrendHistory:])
+			m.trendHistory = m.trendHistory[:n]
 		}
 
 		if w > m.sessionPeakW {
@@ -1341,6 +1349,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.sessionSamples = 0
 			m.sessionEnergyW = 0
 			m.samples60s = nil
+			m.trendHistory = nil
 			m.sessionStart = time.Now()
 		case "m":
 			if m.reader != nil && !m.reader.DemoMode && m.reader.FanPWMPath == "" {
@@ -2831,7 +2840,11 @@ func (m model) powerContent(w, h int, th Theme) string {
 	sparkH := rem - tableH
 
 	if sparkH > 0 {
-		lines = append(lines, strings.Split(renderMultiRowSparkline(hist, w, sparkH, th), "\n")...)
+		trendHist := m.trendHistory
+		if len(trendHist) == 0 {
+			trendHist = hist
+		}
+		lines = append(lines, strings.Split(renderMultiRowSparkline(trendHist, w, sparkH, th), "\n")...)
 	}
 	lines = append(lines, renderMetricsTable(w, elapsed, peak60, m.sessionPeakW, avg60, sessAvg, energy60*1000.0, m.sessionEnergyW*1000.0, tableH, th)...)
 	return strings.Join(lines, "\n")

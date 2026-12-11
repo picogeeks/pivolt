@@ -828,7 +828,7 @@ func TestUpdateKeybindingsAndFanHints(t *testing.T) {
 	// Reset session stats
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	m = next.(model)
-	if m.sessionPeakW != 0 || m.sessionSamples != 0 || len(m.samples60s) != 0 {
+	if m.sessionPeakW != 0 || m.sessionSamples != 0 || len(m.samples60s) != 0 || len(m.trendHistory) != 0 {
 		t.Error("expected session stats to reset after pressing r")
 	}
 }
@@ -1094,5 +1094,26 @@ func TestBrailleSparkline(t *testing.T) {
 	}
 	if !hasBraille {
 		t.Errorf("expected Braille graph characters, got:\n%s", out)
+	}
+}
+
+func TestTrendHistoryOutlasts60sWindow(t *testing.T) {
+	m := demoModel(120, 30)
+	m.samples60s = nil
+	m.trendHistory = nil
+	start := time.Now().Add(-5 * time.Minute)
+	for i := 0; i < 200; i++ {
+		snap := Snapshot{
+			Timestamp: start.Add(time.Duration(i) * time.Second),
+			Rails:     []RailReading{{Name: "VDD_CORE", Volts: 5.0, Amps: 0.8 + float64(i%5)*0.1}},
+		}
+		next, _ := m.Update(snapMsg{snap: snap})
+		m = next.(model)
+	}
+	if len(m.samples60s) > 61 {
+		t.Errorf("samples60s should stay capped at 60s window, got %d", len(m.samples60s))
+	}
+	if len(m.trendHistory) != 200 {
+		t.Errorf("trendHistory should retain 200 samples, got %d", len(m.trendHistory))
 	}
 }
