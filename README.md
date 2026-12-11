@@ -3,7 +3,7 @@
 <img src="assets/pivolt-logo.png" alt="PiVOLT" width="430" />
 
 [![Release](https://img.shields.io/github/v/release/picogeeks/pivolt?style=flat-square&color=89b4fa)](https://github.com/picogeeks/pivolt/releases/latest)
-[![Release CI](https://img.shields.io/github/actions/workflow/status/picogeeks/pivolt/release.yml?branch=main&label=release%20ci&style=flat-square)](https://github.com/picogeeks/pivolt/actions/workflows/release.yml)
+[![Release CI](https://img.shields.io/github/actions/workflow/status/picogeeks/pivolt/release.yml?label=release%20ci&style=flat-square)](https://github.com/picogeeks/pivolt/actions/workflows/release.yml)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/picogeeks/pivolt?style=flat-square&color=00ADD8)](go.mod)
 [![Raspberry Pi 5](https://img.shields.io/badge/Raspberry%20Pi%205-BCM2712-c51a4a?style=flat-square&logo=raspberrypi&logoColor=white)](#installation)
 [![License](https://img.shields.io/github/license/picogeeks/pivolt?style=flat-square&color=a6e3a1)](LICENSE)
