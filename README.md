@@ -26,14 +26,16 @@ pivolt --demo      # Preview with simulated Pi 5 telemetry anywhere
 ![PiVOLT Compact View](assets/pivolt_compact.gif)
 
 ## Features
-- **Every Power Rail, Live:** Watch real-time voltage, current, wattage, and load share across all 12 PMIC rails at a glance.
-- **Power History & Energy Tracking:** Spot spikes instantly with a 60-second high-resolution Braille graph alongside Peak, Average, and `mWh` energy metrics.
-- **Active Cooler Fan Control:** See where your Pi sits on its thermal fan curve and switch between `AUTO` and `MANUAL` PWM (`0–100%`) from the keyboard.
-- **Thermal, Clock & PSU Diagnostics:** Monitor CPU, PMIC, and NVMe SSD temperatures, PCIe link speed (`Gen 2` / `Gen 3`), live ARM/GPU clocks, USB-PD headroom (`5A PD` vs `⚠ 3A Cap`), and decoded throttling flags.
-- **Built-in Stress Test & Governor Switcher:** Push all CPU cores with `B` to test cooling under load, or cycle Linux CPU governors (`ondemand`, `schedutil`, `powersave`, `performance`) with `G`.
-- **Script-Ready Exports:** Grab a one-shot JSON snapshot (`--json`) or stream timestamped CSV logs (`--log`) for benchmarks and automation.
-- **Adapts to Any Terminal:** Automatically switches between a wide 2×2 dashboard (`≥100` cols) and a dense stacked layout (`80–99` cols), with 6 built-in color themes.
-- **Works Anywhere in Demo Mode:** Automatically simulates Pi 5 telemetry on non-Pi machines (or pass `--demo`) for effortless testing on macOS and Linux.
+- ⚡ **Real-Time Power & Clocks:** Live board wattage, cumulative energy (`mWh`), rolling 60s Braille sparklines, and real-time ARM CPU & V3D GPU frequencies.
+- 📊 **Per-Rail PMIC Breakdown:** Individual power rail telemetry (`VDD_CORE`, `DDR_VDD2`, `3V3_SYS`, etc.) with a one-key toggle (`V`) between Watts/Share `%` and Volts/Amps.
+- 🔌 **USB-PD Input Diagnostics:** Instantly verifies whether your power supply negotiated full `5A PD` (25W) or fell back to a `3A Cap`, alongside live `EXT5V` rail voltage monitoring.
+- 🩺 **Live & Historical Health Alerts:** Plain-English decoder for active and past-since-boot under-voltage, frequency cap, and thermal throttling flags.
+- ❄️ **Interactive PWM Fan Control:** Switch between `AUTO` and `MANUAL` (`M`), dial in exact duty cycles (`+`/`-`), view the active thermal curve, and exit safely with automatic restoration prompts.
+- ⚙️ **On-the-Fly CPU Governor Tuning:** Cycle CPU governors (`ondemand`, `schedutil`, `powersave`, `performance`) with `G` to balance idle power draw against peak throughput.
+- 💾 **NVMe Thermals & PCIe Link Speed:** Auto-detects attached NVMe SSDs to report controller temperature and negotiated PCIe link generation (`Gen 2` vs. `Gen 3`).
+- 🔥 **Built-In Stress Test:** Load all Cortex-A76 cores (`B`) to test cooling curves and power stability without needing `stress-ng`.
+- 📐 **Fully Responsive TUI & Themes:** Adapts seamlessly from wide multi-column dashboards down to compact `80×24` SSH windows, with 6 switchable color themes (`T`).
+- 🚀 **Zero External Dependencies:** Ships as a single static binary with no runtime dependencies — complete with `--json`, `--log` CSV export, and `--demo` flags.
 
 ## Installation
 
@@ -44,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/picogeeks/pivolt/main/install.sh | 
 ```
 
 Optional environment variables:
-- `PIVOLT_VERSION=v0.3.0` — install a specific release tag
+- `PIVOLT_VERSION=v0.3.1` — install a specific release tag
 - `INSTALL_DIR=$HOME/.local/bin` — install without `sudo`
 
 ### Prebuilt Binary

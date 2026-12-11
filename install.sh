@@ -45,26 +45,26 @@ fetch_stdout() {
 detect_os() {
   os=$(uname -s | tr '[:upper:]' '[:lower:]')
   case "$os" in
-    linux) printf 'linux' ;;
-    darwin) printf 'darwin' ;;
-    *) err "Unsupported operating system: $os" ;;
+  linux) printf 'linux' ;;
+  darwin) printf 'darwin' ;;
+  *) err "Unsupported operating system: $os" ;;
   esac
 }
 
 detect_arch() {
   arch=$(uname -m)
   case "$arch" in
-    aarch64 | arm64) printf 'arm64' ;;
-    x86_64 | amd64) printf 'amd64' ;;
-    *) err "Unsupported architecture: $arch" ;;
+  aarch64 | arm64) printf 'arm64' ;;
+  x86_64 | amd64) printf 'amd64' ;;
+  *) err "Unsupported architecture: $arch" ;;
   esac
 }
 
 resolve_version() {
   if [ -n "$VERSION" ]; then
     case "$VERSION" in
-      v*) printf '%s' "$VERSION" ;;
-      *) printf 'v%s' "$VERSION" ;;
+    v*) printf '%s' "$VERSION" ;;
+    *) printf 'v%s' "$VERSION" ;;
     esac
     return
   fi
@@ -72,7 +72,7 @@ resolve_version() {
   api_url="https://api.github.com/repos/${REPO}/releases/latest"
   tag=$(fetch_stdout "$api_url" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   if [ -z "$tag" ]; then
-    err "Could not determine latest release version from ${api_url}. Set PIVOLT_VERSION=v0.3.0 or install from source."
+    err "Could not determine latest release version from ${api_url}. Set PIVOLT_VERSION=v0.3.1 or install from source."
   fi
   printf '%s' "$tag"
 }
