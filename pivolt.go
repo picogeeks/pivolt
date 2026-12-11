@@ -28,7 +28,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const appVersion = "v0.1.0"
+const appVersion = "v0.2.0"
 
 // --- Color Themes ---
 
@@ -1467,21 +1467,11 @@ func (m model) viewWide(W, H int, th Theme) string {
 	// underneath it instead of beside it.
 	logoRows, logoW := buildLogoRows(m.tickCount, th)
 	brandW := logoW
-	metaW := ansi.StringWidth(m.metaLine(th))
-	badgeW := 0
 	if badges := m.badgePills(th); len(badges) > 0 {
-		badgeW = ansi.StringWidth(strings.Join(badges, " "))
-	}
-	combinedW := metaW
-	if badgeW > 0 {
-		if combinedW > 0 {
-			combinedW += 2 + badgeW
-		} else {
-			combinedW = badgeW
+		badgeRowW := ansi.StringWidth(strings.Join(badges, " ")) + 1 + len(appVersion)
+		if badgeRowW > brandW {
+			brandW = badgeRowW
 		}
-	}
-	if combinedW > brandW {
-		brandW = combinedW
 	}
 	topWant := 6
 	sideWant := len(logoRows) + 3
@@ -2028,21 +2018,20 @@ func (m model) headerContent(w, h int, th Theme) string {
 	badges := strings.Join(m.badgePills(th), " ")
 	meta := m.metaLine(th)
 	ver := lipgloss.NewStyle().Foreground(th.Muted).Bold(true).Render(appVersion)
-	metaWithVer := spreadLine(meta, ver, logoW)
-
-	combined := metaWithVer
+	bottomRow := spreadLine(meta, ver, logoW)
 	if badges != "" {
-		combined = meta + "  " + badges + "  " + ver
+		if ansi.StringWidth(badges)+1+ansi.StringWidth(ver) <= logoW {
+			bottomRow = spreadLine(badges, ver, logoW)
+		} else {
+			bottomRow = badges + " " + ver
+		}
 	}
 	appendMeta := func(lines []string) []string {
 		if len(lines) >= h {
 			return lines
 		}
-		if combined != "" {
-			return append(lines, combined)
-		}
-		if badges != "" {
-			return append(lines, badges)
+		if bottomRow != "" {
+			return append(lines, bottomRow)
 		}
 		return lines
 	}
@@ -2051,9 +2040,8 @@ func (m model) headerContent(w, h int, th Theme) string {
 		brand := append([]string{}, logoRows...)
 		brandW := logoW
 
-		// Use the row(s) under the logo for the live badges, attribution, and version.
-		// If there are two free rows (h >= 6) and badges are active, keep attribution+version
-		// on one row and badges on the next; otherwise combine or fall back to what fits.
+		// Use the row under the logo for attribution + version, or badges + version
+		// when any badge is active so the separator does not shift right.
 		tryAppend := func(candidate string) bool {
 			if candidate == "" || len(brand) >= h {
 				return false
@@ -2070,16 +2058,8 @@ func (m model) headerContent(w, h int, th Theme) string {
 			brandW = nextW
 			return true
 		}
-		if badges != "" && len(brand)+2 <= h && tryAppend(metaWithVer) {
+		if !tryAppend(bottomRow) && badges != "" {
 			tryAppend(badges)
-		} else if !tryAppend(combined) {
-			if badges != "" {
-				if !tryAppend(spreadLine(badges, ver, logoW)) {
-					tryAppend(badges)
-				}
-			} else {
-				tryAppend(metaWithVer)
-			}
 		}
 
 		if w >= brandW+3+18 {

@@ -270,6 +270,44 @@ func TestHeaderPlacesVersionOnMetaLine(t *testing.T) {
 	}
 }
 
+func TestHeaderBadgesHideMetaWithoutShiftingDivider(t *testing.T) {
+	m := demoModel(120, 30)
+	m.snap.IsDemo = false
+	baseLines := strings.Split(ansi.Strip(m.headerContent(70, 5, themes[0])), "\n")
+	baseSep := strings.Index(baseLines[0], "│")
+	if baseSep < 0 {
+		t.Fatalf("expected divider in header line %q", baseLines[0])
+	}
+
+	m.snap.CPUGovernor = "performance"
+	m.govToastExp = time.Now().Add(5 * time.Second)
+	badgeLines := strings.Split(ansi.Strip(m.headerContent(70, 5, themes[0])), "\n")
+	badgeSep := strings.Index(badgeLines[0], "│")
+	if badgeSep != baseSep {
+		t.Errorf("divider shifted from %d to %d when governor badge appeared", baseSep, badgeSep)
+	}
+	if strings.Contains(badgeLines[4], "picogeeks.com") {
+		t.Errorf("attribution should be hidden when badges are active: %q", badgeLines[4])
+	}
+	if !strings.Contains(badgeLines[4], "GOV: performance") || !strings.Contains(badgeLines[4], appVersion) {
+		t.Errorf("badge row should show governor badge and version: %q", badgeLines[4])
+	}
+
+	m.govToastExp = time.Time{}
+	m.stress = &stressRunner{active: true}
+	stressLines := strings.Split(ansi.Strip(m.headerContent(70, 5, themes[0])), "\n")
+	stressSep := strings.Index(stressLines[0], "│")
+	if stressSep != baseSep {
+		t.Errorf("divider shifted from %d to %d when stress badge appeared", baseSep, stressSep)
+	}
+	if strings.Contains(stressLines[4], "picogeeks.com") {
+		t.Errorf("attribution should be hidden when stress badge is active: %q", stressLines[4])
+	}
+	if !strings.Contains(stressLines[4], "STRESS TEST") || !strings.Contains(stressLines[4], appVersion) {
+		t.Errorf("badge row should show stress badge and version: %q", stressLines[4])
+	}
+}
+
 func TestWideHeaderFitsAcrossWidths(t *testing.T) {
 	for w := 100; w <= 160; w += 2 {
 		for _, h := range []int{24, 26, 40} {
