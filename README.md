@@ -1,22 +1,39 @@
 # PiVOLT (`pivolt`)
 
-Real-time **Raspberry Pi 5** power telemetry and PWM active-cooler fan control in a standalone Go Terminal User Interface (TUI).
+[![Release](https://img.shields.io/github/v/release/picogeeks/pivolt?style=flat-square&color=89b4fa)](https://github.com/picogeeks/pivolt/releases/latest)
+[![Release CI](https://img.shields.io/github/actions/workflow/status/picogeeks/pivolt/release.yml?branch=main&label=release%20ci&style=flat-square)](https://github.com/picogeeks/pivolt/actions/workflows/release.yml)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/picogeeks/pivolt?style=flat-square&color=00ADD8)](go.mod)
+[![Raspberry Pi 5](https://img.shields.io/badge/Raspberry%20Pi%205-BCM2712-c51a4a?style=flat-square&logo=raspberrypi&logoColor=white)](#installation)
+[![License](https://img.shields.io/github/license/picogeeks/pivolt?style=flat-square&color=a6e3a1)](LICENSE)
 
-### Noraml View
+Real-time power telemetry, thermal diagnostics, and PWM fan control for **Raspberry Pi 5** — packaged in a standalone Go terminal UI.
+
+## Quick Start
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/picogeeks/pivolt/main/install.sh | sh
+```
+
+```bash
+sudo pivolt        # Live Pi 5 telemetry + fan & governor control
+pivolt --demo      # Preview with simulated Pi 5 telemetry anywhere
+```
+
+### Normal View
 ![PiVOLT Normal View](assets/pivolt_full.gif)
 
 ### Compact View
 ![PiVOLT Compact View](assets/pivolt_compact.gif)
 
 ## Features
-- **Live PMIC Rail Telemetry:** Per-rail voltage, current, wattage, share percentage, and load bars via `vcgencmd pmic_read_adc`.
-- **Power Consumption & Sparkline:** 60-second high-resolution Braille power graph plus Peak, Average, and Energy (`mWh`) metrics for both the last 60 seconds and the full session.
-- **Active Cooler PWM Control:** Displays the Pi 5 thermal trip-point curve and allows switching between `AUTO` and `MANUAL` PWM duty cycle (`0–100%`).
-- **System Vitals & Health:** CPU, PMIC, and NVMe SSD temperatures, PCIe link speed (`Gen 2` / `Gen 3`), live CPU (`ARM`) and GPU (`V3D`) frequencies, 5V input rail with USB-PD negotiated current (`5A PD` / `⚠ 3A Cap`), and active + historical `vcgencmd get_throttled` flag decoding.
-- **Built-in Stress Test (`B`) & Governor Switcher (`G`):** Spawns multi-core floating-point load workers (`runtime.NumCPU()`) with a blinking `🔥 STRESS TEST` badge and red panel borders, and cycles the Linux CPU governor (`ondemand` → `schedutil` → `powersave` → `performance`).
-- **Headless & Scripting Export:** One-shot JSON output (`--json`) and live CSV telemetry streaming (`--log`).
-- **Responsive Layout & Themes:** Automatically adapts between wide (2x2 grid, `>=100` cols) and stacked (`80–99` cols) layouts with 6 built-in color themes.
-- **Demo Mode:** Automatic fallback (or `--demo` flag) with simulated Pi 5 telemetry for macOS/Linux development workstations.
+- **Every Power Rail, Live:** Watch real-time voltage, current, wattage, and load share across all 12 PMIC rails at a glance.
+- **Power History & Energy Tracking:** Spot spikes instantly with a 60-second high-resolution Braille graph alongside Peak, Average, and `mWh` energy metrics.
+- **Active Cooler Fan Control:** See where your Pi sits on its thermal fan curve and switch between `AUTO` and `MANUAL` PWM (`0–100%`) from the keyboard.
+- **Thermal, Clock & PSU Diagnostics:** Monitor CPU, PMIC, and NVMe SSD temperatures, PCIe link speed (`Gen 2` / `Gen 3`), live ARM/GPU clocks, USB-PD headroom (`5A PD` vs `⚠ 3A Cap`), and decoded throttling flags.
+- **Built-in Stress Test & Governor Switcher:** Push all CPU cores with `B` to test cooling under load, or cycle Linux CPU governors (`ondemand`, `schedutil`, `powersave`, `performance`) with `G`.
+- **Script-Ready Exports:** Grab a one-shot JSON snapshot (`--json`) or stream timestamped CSV logs (`--log`) for benchmarks and automation.
+- **Adapts to Any Terminal:** Automatically switches between a wide 2×2 dashboard (`≥100` cols) and a dense stacked layout (`80–99` cols), with 6 built-in color themes.
+- **Works Anywhere in Demo Mode:** Automatically simulates Pi 5 telemetry on non-Pi machines (or pass `--demo`) for effortless testing on macOS and Linux.
 
 ## Installation
 
@@ -49,7 +66,7 @@ Requires Go `1.26+`:
 go install github.com/picogeeks/pivolt@latest
 ```
 
-Make sure `$(go env GOPATH)/bin` is in your `PATH`. On Raspberry Pi 5, run with `sudo "$(command -v pivolt)"` when controlling fan PWM or CPU governors.
+Ensure `$(go env GOPATH)/bin` is in your `PATH`. On Raspberry Pi 5, run with `sudo "$(command -v pivolt)"` when controlling fan PWM or CPU governors.
 
 ### Build from Source
 
@@ -60,29 +77,22 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o pivolt pivolt.go
 sudo mv pivolt /usr/local/bin/
 ```
 
-## Build & Run
+## Usage & Flags
 
 ```bash
-# Run locally with simulated telemetry
-go run pivolt.go --demo
+# Run on Raspberry Pi 5 (sudo required for manual PWM & CPU governor writes)
+sudo pivolt
 
-# Preview 3A PSU cap and historical throttle warnings in demo mode
-go run pivolt.go --demo --demo-warn
+# Run with simulated Pi 5 telemetry (or preview 3A PSU cap & throttle warnings)
+pivolt --demo
+pivolt --demo --demo-warn
 
-# Run with a custom polling interval (minimum 100ms)
-go run pivolt.go --demo --interval 250ms
+# Custom polling interval (minimum 100ms)
+pivolt --demo --interval 250ms
 
-# Print a single telemetry snapshot as JSON and exit
-go run pivolt.go --demo --json
-
-# Stream timestamped telemetry & rail wattage to CSV during a run
-go run pivolt.go --demo --log telemetry.csv
-
-# Cross-compile a standalone ARM64 binary for Raspberry Pi 5
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o pivolt pivolt.go
-
-# Run on Raspberry Pi 5 (sudo required for manual PWM & CPU governor writes to sysfs)
-sudo ./pivolt
+# One-shot JSON snapshot or live CSV telemetry stream
+pivolt --demo --json
+pivolt --demo --log telemetry.csv
 ```
 
 ## Keybindings
