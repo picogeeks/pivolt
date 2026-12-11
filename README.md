@@ -2,11 +2,11 @@
 
 Real-time **Raspberry Pi 5** power telemetry and PWM active-cooler fan control in a standalone Go Terminal User Interface (TUI).
 
-### Wide View
-![PiVOLT Wide View](assets/demo-wide.gif)
+### Noraml View
+![PiVOLT Normal View](assets/pivolt_full.gif)
 
 ### Compact View
-![PiVOLT Compact View](assets/demo-compact.gif)
+![PiVOLT Compact View](assets/pivolt_compact.gif)
 
 ## Features
 - **Live PMIC Rail Telemetry:** Per-rail voltage, current, wattage, share percentage, and load bars via `vcgencmd pmic_read_adc`.
