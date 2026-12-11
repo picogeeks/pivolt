@@ -1,4 +1,13 @@
 #!/usr/bin/env sh
+# pivolt installer for macOS and Linux.
+#
+#   curl -fsSL https://raw.githubusercontent.com/picogeeks/pivolt/main/install.sh | sh
+#
+# Environment:
+#   PIVOLT_VERSION   latest (default) or a release tag such as v0.4.0
+#   INSTALL_DIR      installation directory (default: /usr/local/bin)
+#   NO_COLOR         disable ANSI colours when set
+
 set -eu
 
 REPO="picogeeks/pivolt"
@@ -6,12 +15,119 @@ BINARY_NAME="pivolt"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 VERSION="${PIVOLT_VERSION:-}"
 
-log() {
-  printf '%s\n' "$*"
+# ---------------------------------------------------------------------------
+# Presentation helpers
+# ---------------------------------------------------------------------------
+
+C_RESET=''
+C_BOLD=''
+C_PINK=''
+C_GREEN=''
+C_ACCENT=''
+C_MUTED=''
+C_WARN=''
+C_WHITE=''
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+  C_RESET=$(printf '\033[0m')
+  C_BOLD=$(printf '\033[1m')
+  C_PINK=$(printf '\033[38;5;197m')
+  C_GREEN=$(printf '\033[38;5;77m')
+  C_ACCENT=$(printf '\033[38;5;39m')
+  C_MUTED=$(printf '\033[38;5;244m')
+  C_WARN=$(printf '\033[38;5;214m')
+  C_WHITE=$(printf '\033[38;5;255m')
+fi
+
+UNICODE=0
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *UTF-8* | *utf8* | *UTF8*) UNICODE=1 ;;
+esac
+
+if [ "$UNICODE" -eq 1 ]; then
+  SYM_HEART='♡'
+  SYM_OK='✓'
+  SYM_ARROW='→'
+  SYM_DOT='•'
+  SYM_WARN='!'
+else
+  SYM_HEART='<3'
+  SYM_OK='+'
+  SYM_ARROW='->'
+  SYM_DOT='-'
+  SYM_WARN='!'
+fi
+
+paint() {
+  code="$1"
+  shift
+  if [ -n "$code" ]; then
+    printf '%s%s%s' "$code" "$*" "$C_RESET"
+  else
+    printf '%s' "$*"
+  fi
+}
+
+pink() { paint "$C_PINK" "$@"; }
+green() { paint "$C_GREEN" "$@"; }
+accent() { paint "$C_ACCENT" "$@"; }
+dim() { paint "$C_MUTED" "$@"; }
+warn() { paint "$C_WARN" "$@"; }
+white() { paint "$C_WHITE" "$@"; }
+strong() { paint "${C_BOLD}${C_WHITE}" "$@"; }
+heading() { paint "${C_BOLD}${C_ACCENT}" "$@"; }
+
+print_logo() {
+  printf '  %s%s\n' "$(paint "${C_BOLD}${C_PINK}" ' ______ __ ')" "$(paint "${C_BOLD}${C_GREEN}" '___ ___ _______ _____  _______ ')"
+  printf '  %s%s\n' "$(paint "${C_BOLD}${C_PINK}" '|   __ \__|')" "$(paint "${C_BOLD}${C_GREEN}" '   |   |       |     ||_     _|')"
+  printf '  %s%s\n' "$(paint "${C_BOLD}${C_PINK}" '|    __/  |')" "$(paint "${C_BOLD}${C_GREEN}" '   |   |   -   |       ||   |  ')"
+  printf '  %s%s\n' "$(paint "${C_BOLD}${C_PINK}" '|___|  |__|')" "$(paint "${C_BOLD}${C_GREEN}" '\_____/|_______|_______||___|  ')"
+  printf '  %s %s %s%s\n' \
+    "$(dim 'made with')" \
+    "$(paint "${C_BOLD}${C_PINK}" "$SYM_HEART")" \
+    "$(dim 'by ')" \
+    "$(paint "${C_BOLD}${C_GREEN}" 'picogeeks.com')"
+}
+
+print_header() {
+  printf '\n'
+  print_logo
+  printf '\n'
+  printf '  %s %s\n' "$(strong 'pivolt installer')" "$(dim "${SYM_DOT} Raspberry Pi 5 power telemetry & fan control")"
+  printf '\n'
+}
+
+row() {
+  printf '  %s  %s  %s\n' \
+    "$(accent "$SYM_ARROW")" \
+    "$(dim "$(printf '%-12s' "$1")")" \
+    "$2"
+}
+
+ok_row() {
+  printf '  %s  %s  %s\n' \
+    "$(green "$SYM_OK")" \
+    "$(dim "$(printf '%-12s' "$1")")" \
+    "$2"
+}
+
+note_row() {
+  printf '  %s  %s  %s\n' \
+    "$(warn "$SYM_WARN")" \
+    "$(dim "$(printf '%-12s' "$1")")" \
+    "$2"
+}
+
+print_quick_start() {
+  printf '  %s\n\n' "$(heading 'Quick start')"
+  printf '    %s  %s\n' "$(white 'sudo pivolt    ')" "$(dim 'live Pi 5 telemetry + fan & governor control')"
+  printf '    %s  %s\n' "$(white 'pivolt --demo  ')" "$(dim 'preview with simulated Pi 5 telemetry')"
+  printf '    %s  %s\n' "$(white 'pivolt --json  ')" "$(dim 'print one-shot telemetry snapshot as JSON')"
+  printf '    %s  %s\n' "$(white 'pivolt --help  ')" "$(dim 'list every option')"
 }
 
 err() {
-  printf 'Error: %s\n' "$*" >&2
+  printf '  %s  %s\n' "$(pink 'error:')" "$*" >&2
   exit 1
 }
 
@@ -45,26 +161,26 @@ fetch_stdout() {
 detect_os() {
   os=$(uname -s | tr '[:upper:]' '[:lower:]')
   case "$os" in
-  linux) printf 'linux' ;;
-  darwin) printf 'darwin' ;;
-  *) err "Unsupported operating system: $os" ;;
+    linux) printf 'linux' ;;
+    darwin) printf 'darwin' ;;
+    *) err "Unsupported operating system: $os" ;;
   esac
 }
 
 detect_arch() {
   arch=$(uname -m)
   case "$arch" in
-  aarch64 | arm64) printf 'arm64' ;;
-  x86_64 | amd64) printf 'amd64' ;;
-  *) err "Unsupported architecture: $arch" ;;
+    aarch64 | arm64) printf 'arm64' ;;
+    x86_64 | amd64) printf 'amd64' ;;
+    *) err "Unsupported architecture: $arch" ;;
   esac
 }
 
 resolve_version() {
   if [ -n "$VERSION" ]; then
     case "$VERSION" in
-    v*) printf '%s' "$VERSION" ;;
-    *) printf 'v%s' "$VERSION" ;;
+      v*) printf '%s' "$VERSION" ;;
+      *) printf 'v%s' "$VERSION" ;;
     esac
     return
   fi
@@ -72,7 +188,7 @@ resolve_version() {
   api_url="https://api.github.com/repos/${REPO}/releases/latest"
   tag=$(fetch_stdout "$api_url" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   if [ -z "$tag" ]; then
-    err "Could not determine latest release version from ${api_url}. Set PIVOLT_VERSION=v0.3.1 or install from source."
+    err "Could not determine latest release version from ${api_url}. Set PIVOLT_VERSION=v0.4.0 or install from source."
   fi
   printf '%s' "$tag"
 }
@@ -84,7 +200,7 @@ verify_checksum() {
 
   expected=$(awk -v f="$archive_name" '$2 == f || $2 == ("*" f) { print $1; exit }' "$checksums_path")
   if [ -z "$expected" ]; then
-    log "Warning: checksum entry for ${archive_name} not found; skipping verification"
+    note_row 'Checksum' "entry for ${archive_name} not found; skipped"
     return 0
   fi
 
@@ -93,17 +209,23 @@ verify_checksum() {
   elif need_cmd shasum; then
     actual=$(shasum -a 256 "$archive_path" | awk '{print $1}')
   else
-    log "Warning: sha256sum/shasum not found; skipping checksum verification"
+    note_row 'Checksum' "sha256sum/shasum not found; skipped"
     return 0
   fi
 
   if [ "$expected" != "$actual" ]; then
     err "Checksum mismatch for ${archive_name} (expected ${expected}, got ${actual})"
   fi
+
+  bytes=$(wc -c < "$archive_path" | tr -d '[:space:]')
+  size=$(awk -v b="$bytes" 'BEGIN { printf "%.1f MB", b / 1048576 }')
+  ok_row 'Checksum' "verified (${size})"
 }
 
 main() {
   need_cmd tar || err "tar is required"
+
+  print_header
 
   os=$(detect_os)
   arch=$(detect_arch)
@@ -112,10 +234,15 @@ main() {
   archive="${BINARY_NAME}_${os}_${arch}.tar.gz"
   base_url="https://github.com/${REPO}/releases/download/${tag}"
 
+  row 'Platform' "${os} ${arch}"
+  row 'Release' "${tag}"
+  row 'Archive' "${archive}"
+  printf '\n'
+
   tmp_dir=$(mktemp -d)
   trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
-  log "Installing ${BINARY_NAME} ${tag} (${os}/${arch})..."
+  row 'Download' "${archive}"
   download_file "${base_url}/${archive}" "${tmp_dir}/${archive}"
 
   if download_file "${base_url}/checksums.txt" "${tmp_dir}/checksums.txt" 2>/dev/null; then
@@ -130,19 +257,28 @@ main() {
     mkdir -p "$INSTALL_DIR"
     cp "${tmp_dir}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
   elif need_cmd sudo; then
-    log "Elevated permissions required to install to ${INSTALL_DIR}"
+    note_row 'Permissions' "using sudo to install to ${INSTALL_DIR}"
     sudo mkdir -p "$INSTALL_DIR"
     sudo cp "${tmp_dir}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
   else
     err "Cannot write to ${INSTALL_DIR} and sudo is unavailable. Re-run with INSTALL_DIR=\"\$HOME/.local/bin\"."
   fi
 
-  log "Installed ${BINARY_NAME} to ${INSTALL_DIR}/${BINARY_NAME}"
-  log ""
-  log "Run on Raspberry Pi 5 (sudo required for manual PWM & CPU governor writes):"
-  log "  sudo ${BINARY_NAME}"
-  log "Or run in demo mode:"
-  log "  ${BINARY_NAME} --demo"
+  ok_row 'Installed' "${INSTALL_DIR}/${BINARY_NAME}"
+  printf '\n'
+
+  case ":${PATH:-}:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *)
+      note_row 'PATH' "${INSTALL_DIR} is not on your PATH"
+      printf '    %s\n' "$(dim 'Add it with:')"
+      printf '      %s\n\n' "$(accent "export PATH=\"${INSTALL_DIR}:\$PATH\"")"
+      ;;
+  esac
+
+  print_quick_start
+  printf '\n'
+  printf '  %s\n\n' "$(green "$SYM_OK") $(strong "${BINARY_NAME} is ready.")"
 }
 
 main "$@"
