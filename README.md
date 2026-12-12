@@ -102,6 +102,19 @@ pivolt --demo --json
 pivolt --demo --log telemetry.csv
 ```
 
+### Running Without `sudo`
+
+- **Raspberry Pi OS:** Users in the `video` group (`sudo usermod -aG video $USER`, then log out and back in) can run `pivolt` for read-only telemetry without `sudo`.
+- **Armbian / Ubuntu:** `/dev/vcio` often defaults to `0600 root:root` (`Can't open device file: /dev/vcio`). Grant the `video` group access with a udev rule:
+
+  ```bash
+  sudo usermod -aG video $USER
+  echo 'KERNEL=="vcio", GROUP="video", MODE="0660"' | sudo tee /etc/udev/rules.d/99-vcio.rules
+  sudo udevadm control --reload-rules && sudo udevadm trigger /dev/vcio
+  ```
+
+*(Interactive manual fan PWM (`M`/`+`/`-`) and CPU governor switching (`G`) still require `sudo pivolt` to write to `/sys`.)*
+
 ## Keybindings
 | Key | Action |
 | --- | --- |

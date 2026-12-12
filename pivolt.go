@@ -815,6 +815,10 @@ func (hr *HardwareReader) Read() (Snapshot, error) {
 		return hr.readSimulated(fanMode, manualPWM), nil
 	}
 
+	// Sample the CPU clock before spawning vcgencmd subprocesses so our own
+	// child-process fork/exec does not trigger an ondemand/schedutil boost.
+	armFreqHz := readARMFreqHz()
+
 	adcOut, err := hr.runVcgencmd("pmic_read_adc")
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("vcgencmd pmic_read_adc failed: %w", err)
@@ -838,8 +842,6 @@ func (hr *HardwareReader) Read() (Snapshot, error) {
 			throttled, _ = strconv.ParseUint(tm[1], 16, 64)
 		}
 	}
-
-	armFreqHz := readARMFreqHz()
 	var cpuGov string
 	if hr.GovPath != "" {
 		if gb, err := os.ReadFile(hr.GovPath); err == nil {
@@ -3724,7 +3726,7 @@ func (l *csvLogger) Close() error {
 }
 
 func main() {
-	interval := flag.Duration("interval", 500*time.Millisecond, "Telemetry refresh interval")
+	interval := flag.Duration("interval", 1*time.Second, "Telemetry refresh interval")
 	demo := flag.Bool("demo", false, "Force simulated Pi 5 telemetry")
 	demoWarn := flag.Bool("demo-warn", false, "Simulate 3A PSU cap and historical throttle warnings in demo mode")
 	jsonOut := flag.Bool("json", false, "Print a single telemetry snapshot as JSON and exit")
