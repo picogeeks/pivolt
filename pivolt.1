@@ -1,4 +1,4 @@
-.TH PIVOLT 1 "December 2026" "PiVOLT v0.5.0" "User Commands"
+.TH PIVOLT 1 "December 2026" "PiVOLT v0.6.0" "User Commands"
 .SH NAME
 pivolt \- Raspberry Pi 5 power telemetry, thermal diagnostics, and PWM fan control
 .SH SYNOPSIS
@@ -64,6 +64,10 @@ Stream telemetry snapshots to a CSV file while running the TUI.
 .TP
 .B \-\-json
 Print a single telemetry snapshot as JSON and exit (legacy shortcut).
+.TP
+.B \-\-no\-update\-check
+Disable the non-blocking startup GitHub release check (also respects
+.BR PIVOLT_NO_UPDATE_CHECK=1 ).
 .SS TUI Keybindings
 .TP
 .B Q / Ctrl+C
@@ -89,6 +93,9 @@ Toggle PMIC rail sort order (Watts/Name) and view (W/% vs V/A).
 .TP
 .B R / P
 Reset session statistics / pause telemetry polling.
+.TP
+.B U
+Open the update dialog when a newer release is available (copy install command, open release page, or dismiss).
 .SH CLI COMMANDS
 .TP
 .B status

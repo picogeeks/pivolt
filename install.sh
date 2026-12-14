@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/picogeeks/pivolt/main/install.sh | sh
 #
 # Environment:
-#   PIVOLT_VERSION   latest (default) or a release tag such as v0.5.0
+#   PIVOLT_VERSION   latest (default) or a release tag such as v0.6.0
 #   INSTALL_DIR      installation directory (default: /usr/local/bin)
 #   NO_COLOR         disable ANSI colours when set
 
@@ -188,7 +188,7 @@ resolve_version() {
   api_url="https://api.github.com/repos/${REPO}/releases/latest"
   tag=$(fetch_stdout "$api_url" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   if [ -z "$tag" ]; then
-    err "Could not determine latest release version from ${api_url}. Set PIVOLT_VERSION=v0.5.0 or install from source."
+    err "Could not determine latest release version from ${api_url}. Set PIVOLT_VERSION=v0.6.0 or install from source."
   fi
   printf '%s' "$tag"
 }

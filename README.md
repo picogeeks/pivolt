@@ -104,6 +104,9 @@ pivolt --demo --interval 250ms
 # One-shot JSON snapshot or live CSV telemetry stream
 pivolt --demo --json
 pivolt --demo --log telemetry.csv
+
+# Disable the non-blocking startup update check (or set PIVOLT_NO_UPDATE_CHECK=1)
+pivolt --no-update-check
 ```
 
 ### Unified CLI Mode (No TUI Overhead)
@@ -158,6 +161,7 @@ All CLI commands support `--json`, `--no-color` (and `NO_COLOR`), `--demo`, and 
 | `V` | Toggle PMIC rails between Power (`W`/`%`) and Voltage/Current (`V`/`A`) (wide terminals show both) |
 | `R` | Reset session statistics |
 | `P` | Pause / resume telemetry polling |
+| `U` | Open update dialog when a newer release is available (copy command, open release page, or dismiss) |
 
 ## Testing
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/csv"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -31,7 +33,14 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const appVersion = "v0.5.0"
+const appVersion = "v0.6.0"
+
+const (
+	githubLatestReleaseAPI = "https://api.github.com/repos/picogeeks/pivolt/releases/latest"
+	githubReleasesPageURL  = "https://github.com/picogeeks/pivolt/releases/latest"
+	pivoltInstallCmd       = "curl -fsSL https://raw.githubusercontent.com/picogeeks/pivolt/main/install.sh | sh"
+	updateCheckTimeout     = 4 * time.Second
+)
 
 //go:embed pivolt.1
 var embeddedManPage string
@@ -1064,6 +1073,172 @@ type govSetMsg struct {
 	err error
 }
 
+type updateCheckMsg struct {
+	available     bool
+	latestVersion string
+	releaseURL    string
+}
+
+type updateCopiedMsg struct{}
+
+func updateCheckDisabledByEnv() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("PIVOLT_NO_UPDATE_CHECK")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func parseSemver(v string) (major, minor, patch int, pre string, ok bool) {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "v")
+	if v == "" {
+		return 0, 0, 0, "", false
+	}
+	if base, _, hasBuild := strings.Cut(v, "+"); hasBuild {
+		v = base
+	}
+	if base, p, hasPre := strings.Cut(v, "-"); hasPre {
+		v = base
+		pre = p
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, "", false
+	}
+	var err error
+	if major, err = strconv.Atoi(parts[0]); err != nil || major < 0 {
+		return 0, 0, 0, "", false
+	}
+	if minor, err = strconv.Atoi(parts[1]); err != nil || minor < 0 {
+		return 0, 0, 0, "", false
+	}
+	if patch, err = strconv.Atoi(parts[2]); err != nil || patch < 0 {
+		return 0, 0, 0, "", false
+	}
+	return major, minor, patch, pre, true
+}
+
+// isNewerVersion returns true if latest represents a strictly newer semver than current.
+func isNewerVersion(latest, current string) bool {
+	lMaj, lMin, lPat, lPre, lOK := parseSemver(latest)
+	cMaj, cMin, cPat, cPre, cOK := parseSemver(current)
+	if !lOK || !cOK {
+		return false
+	}
+	if lMaj != cMaj {
+		return lMaj > cMaj
+	}
+	if lMin != cMin {
+		return lMin > cMin
+	}
+	if lPat != cPat {
+		return lPat > cPat
+	}
+	return lPre == "" && cPre != ""
+}
+
+func checkUpdateCmd(endpoint, currentVersion string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), updateCheckTimeout)
+		defer cancel()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return updateCheckMsg{}
+		}
+		req.Header.Set("User-Agent", "pivolt/"+currentVersion)
+		req.Header.Set("Accept", "application/vnd.github+json")
+
+		client := &http.Client{Timeout: updateCheckTimeout}
+		resp, err := client.Do(req)
+		if err != nil {
+			return updateCheckMsg{}
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			return updateCheckMsg{}
+		}
+
+		var payload struct {
+			TagName string `json:"tag_name"`
+			HTMLURL string `json:"html_url"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload); err != nil {
+			return updateCheckMsg{}
+		}
+
+		tag := strings.TrimSpace(payload.TagName)
+		if !isNewerVersion(tag, currentVersion) {
+			return updateCheckMsg{}
+		}
+		url := strings.TrimSpace(payload.HTMLURL)
+		if url == "" {
+			url = githubReleasesPageURL
+		}
+		return updateCheckMsg{
+			available:     true,
+			latestVersion: tag,
+			releaseURL:    url,
+		}
+	}
+}
+
+func openBrowserCmd(url string) tea.Cmd {
+	return func() tea.Msg {
+		if !strings.HasPrefix(url, "https://") {
+			return nil
+		}
+		var bin string
+		switch runtime.GOOS {
+		case "darwin":
+			bin = "open"
+		case "linux":
+			bin = "xdg-open"
+		default:
+			return nil
+		}
+		cmd := exec.Command(bin, url)
+		if err := cmd.Start(); err == nil {
+			go func() { _ = cmd.Wait() }()
+		}
+		return nil
+	}
+}
+
+func copyToClipboardCmd(text string) tea.Cmd {
+	return func() tea.Msg {
+		// Emit OSC 52 so clipboard copy works over SSH as well as local terminals.
+		encoded := base64.StdEncoding.EncodeToString([]byte(text))
+		_, _ = fmt.Fprintf(os.Stdout, "\x1b]52;c;%s\x07", encoded)
+
+		// Also try native OS clipboard utilities for local desktop sessions.
+		type clipTool struct {
+			name string
+			args []string
+		}
+		var tools []clipTool
+		switch runtime.GOOS {
+		case "darwin":
+			tools = []clipTool{{name: "pbcopy"}}
+		case "linux":
+			tools = []clipTool{
+				{name: "wl-copy"},
+				{name: "xclip", args: []string{"-selection", "clipboard"}},
+				{name: "xsel", args: []string{"--clipboard", "--input"}},
+			}
+		}
+		for _, t := range tools {
+			if path, err := exec.LookPath(t.name); err == nil {
+				cmd := exec.Command(path, t.args...)
+				cmd.Stdin = strings.NewReader(text)
+				if err := cmd.Run(); err == nil {
+					break
+				}
+			}
+		}
+		return updateCopiedMsg{}
+	}
+}
+
 type stressRunner struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -1158,6 +1333,13 @@ type model struct {
 	paused          bool
 	showDemoNotice  bool
 	showQuitConfirm bool
+	showUpdateModal bool
+	updateAvailable bool
+	updateDismissed bool
+	updateCopied    bool
+	noUpdateCheck   bool
+	latestVersion   string
+	releaseURL      string
 	themeIdx        int
 	themeToastExp   time.Time
 	govToastExp     time.Time
@@ -1195,7 +1377,11 @@ func cycleGovCmd(r *HardwareReader, current string) tea.Cmd {
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(readSnapCmd(m.reader), tickCmd(m.interval))
+	cmds := []tea.Cmd{readSnapCmd(m.reader), tickCmd(m.interval)}
+	if !m.noUpdateCheck && !updateCheckDisabledByEnv() {
+		cmds = append(cmds, checkUpdateCmd(githubLatestReleaseAPI, appVersion))
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1286,6 +1472,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.govToastExp = time.Now().Add(2500 * time.Millisecond)
 		return m, nil
 
+	case updateCheckMsg:
+		if msg.available {
+			m.updateAvailable = true
+			m.latestVersion = msg.latestVersion
+			m.releaseURL = msg.releaseURL
+		}
+		return m, nil
+
+	case updateCopiedMsg:
+		m.updateCopied = true
+		return m, nil
+
 	case tea.KeyMsg:
 		key := strings.ToLower(msg.String())
 		if m.showQuitConfirm {
@@ -1333,6 +1531,43 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.showUpdateModal {
+			switch key {
+			case "esc", "enter", " ", "u":
+				m.showUpdateModal = false
+				m.updateCopied = false
+			case "d":
+				m.showUpdateModal = false
+				m.updateCopied = false
+				m.updateDismissed = true
+			case "c":
+				return m, copyToClipboardCmd(pivoltInstallCmd)
+			case "o":
+				if m.releaseURL != "" {
+					return m, openBrowserCmd(m.releaseURL)
+				}
+			case "q":
+				m.showUpdateModal = false
+				if m.reader != nil {
+					fanMode, _ := m.reader.FanState()
+					govMod, _, _ := m.reader.GovernorModified()
+					if fanMode == "MANUAL" || govMod {
+						m.showQuitConfirm = true
+						return m, nil
+					}
+				}
+				m.stress.Stop()
+				return m, tea.Quit
+			case "ctrl+c":
+				m.stress.Stop()
+				if m.reader != nil {
+					m.reader.SetKeepManualOnExit(false)
+					m.reader.SetGovExitMode("restore")
+				}
+				return m, tea.Quit
+			}
+			return m, nil
+		}
 		switch key {
 		case "q":
 			if m.reader != nil {
@@ -1362,6 +1597,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "p":
 			m.paused = !m.paused
+		case "u":
+			if m.hasVisibleUpdate() {
+				m.showUpdateModal = true
+			}
 		case "s":
 			m.sortByWatts = !m.sortByWatts
 		case "v":
@@ -1414,6 +1653,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m model) hasVisibleUpdate() bool {
+	return m.updateAvailable && !m.updateDismissed && m.latestVersion != ""
 }
 
 func (m model) calc60sStats() (peak, avg, energyWh float64, history []float64) {
@@ -1491,6 +1734,9 @@ func (m model) View() string {
 		hasOndemand := m.reader.HasGovernor("ondemand")
 		return overlayCentered(base, renderQuitConfirmBox(W, fanMode == "MANUAL", manualPWM, govMod, initGov, curGov, hasOndemand, th), W, H)
 	}
+	if m.showUpdateModal {
+		return overlayCentered(base, renderUpdateBox(W, appVersion, m.latestVersion, m.releaseURL, m.updateCopied, th), W, H)
+	}
 	return base
 }
 
@@ -1559,7 +1805,7 @@ func (m model) viewWide(W, H int, th Theme) string {
 	if m.reader != nil {
 		defaultGov = m.reader.DefaultGovernor()
 	}
-	footer := renderFooter(usableW, m.sortByWatts, m.showRailVA, m.snap.CPUGovernor, defaultGov, th)
+	footer := renderFooterWithUpdate(usableW, m.sortByWatts, m.showRailVA, m.hasVisibleUpdate(), m.snap.CPUGovernor, defaultGov, th)
 
 	topRow := lipgloss.JoinHorizontal(lipgloss.Top, header, " ", fan)
 	bottomRow := lipgloss.JoinHorizontal(lipgloss.Top, power, " ", rails)
@@ -1626,7 +1872,7 @@ func (m model) viewStacked(W, H int, th Theme) string {
 	if m.reader != nil {
 		defaultGov = m.reader.DefaultGovernor()
 	}
-	footer := "  " + renderFooter(W-2, m.sortByWatts, m.showRailVA, m.snap.CPUGovernor, defaultGov, th)
+	footer := "  " + renderFooterWithUpdate(W-2, m.sortByWatts, m.showRailVA, m.hasVisibleUpdate(), m.snap.CPUGovernor, defaultGov, th)
 
 	blocks := []string{header, fan, power, rails}
 	if gap > 0 {
@@ -1956,6 +2202,70 @@ func renderQuitConfirmBox(W int, fanManual bool, manualPWM int, govMod bool, ini
 		Render(content)
 }
 
+func renderUpdateBox(W int, currentVer, latestVer, releaseURL string, copied bool, th Theme) string {
+	boxW := 88
+	if W-4 < boxW {
+		boxW = W - 4
+	}
+	if boxW < 36 {
+		boxW = W
+	}
+	if releaseURL == "" {
+		releaseURL = githubReleasesPageURL
+	}
+
+	title := lipgloss.NewStyle().Foreground(th.Green).Bold(true).
+		Render("⬆ PiVOLT Update Available")
+
+	verLine := lipgloss.NewStyle().Foreground(th.Muted).Render("Current: ") +
+		lipgloss.NewStyle().Foreground(th.Text).Bold(true).Render(currentVer) +
+		lipgloss.NewStyle().Foreground(th.Muted).Render("  →  Latest: ") +
+		lipgloss.NewStyle().Foreground(th.Green).Bold(true).Render(latestVer)
+
+	cmdLabel := lipgloss.NewStyle().Foreground(th.Text).Render("Update using the installer:")
+	cmdLine := lipgloss.NewStyle().Foreground(th.Cyan).Bold(true).Render("  " + pivoltInstallCmd)
+
+	urlLabel := lipgloss.NewStyle().Foreground(th.Text).Render("Release notes & downloads:")
+	urlLine := lipgloss.NewStyle().Foreground(th.Accent).Underline(true).Render("  " + releaseURL)
+
+	actions := lipgloss.NewStyle().Foreground(th.Green).Bold(true).Render("[C]") +
+		lipgloss.NewStyle().Foreground(th.Text).Render(" Copy Command   ") +
+		lipgloss.NewStyle().Foreground(th.Cyan).Bold(true).Render("[O]") +
+		lipgloss.NewStyle().Foreground(th.Text).Render(" Open Release Page   ") +
+		lipgloss.NewStyle().Foreground(th.Yellow).Bold(true).Render("[D]") +
+		lipgloss.NewStyle().Foreground(th.Text).Render(" Dismiss   ") +
+		lipgloss.NewStyle().Foreground(th.Muted).Bold(true).Render("[Esc/Enter]") +
+		lipgloss.NewStyle().Foreground(th.Muted).Render(" Close")
+
+	lines := []string{
+		title,
+		"",
+		verLine,
+		"",
+		cmdLabel,
+		cmdLine,
+	}
+	if copied {
+		lines = append(lines, lipgloss.NewStyle().Foreground(th.Green).Bold(true).Render("  ✓ Copied command to clipboard"))
+	}
+	lines = append(lines,
+		"",
+		urlLabel,
+		urlLine,
+		"",
+		actions,
+	)
+
+	content := strings.Join(lines, "\n")
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(th.Green).
+		Padding(1, 2).
+		Width(boxW).
+		Render(content)
+}
+
 // renderSizeNotice mirrors btop's "Terminal size too small" screen: a plain
 // background with the current size in red/green depending on which axis is
 // below the requirement, followed by the required size.
@@ -2109,6 +2419,15 @@ func (m model) headerContent(w, h int, th Theme) string {
 	// wordmark and put the live vitals on one line underneath it instead.
 	if h >= len(logoRows) && w >= logoW {
 		lines := append([]string{}, logoRows...)
+		if m.hasVisibleUpdate() && bottomRow != "" && len(lines) < h {
+			if len(lines)+1 < h {
+				if vitals := m.vitalsInline(w, th); vitals != "" {
+					lines = append(lines, vitals)
+				}
+			}
+			lines = append(lines, bottomRow)
+			return strings.Join(lines, "\n")
+		}
 		if len(lines) < h {
 			if vitals := m.vitalsInline(w, th); vitals != "" {
 				lines = append(lines, vitals)
@@ -2224,6 +2543,14 @@ func (m model) badgePills(th Theme) []string {
 				Padding(0, 1).
 				Render("GOV: "+m.snap.CPUGovernor))
 		}
+	}
+	if m.hasVisibleUpdate() {
+		badges = append(badges, lipgloss.NewStyle().
+			Background(th.Green).
+			Foreground(th.Bg).
+			Bold(true).
+			Padding(0, 1).
+			Render("⬆ "+m.latestVersion))
 	}
 	return badges
 }
@@ -3274,6 +3601,10 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 // --- Footer ---
 
 func renderFooter(w int, sortByWatts, showRailVA bool, governor, defaultGov string, th Theme) string {
+	return renderFooterWithUpdate(w, sortByWatts, showRailVA, false, governor, defaultGov, th)
+}
+
+func renderFooterWithUpdate(w int, sortByWatts, showRailVA, hasUpdate bool, governor, defaultGov string, th Theme) string {
 	if w <= 0 {
 		return ""
 	}
@@ -3309,6 +3640,9 @@ func renderFooter(w int, sortByWatts, showRailVA bool, governor, defaultGov stri
 		pill("V", "Rails: "+railLabel, th.Cyan) +
 		pill("R", "Reset", th.Cyan) +
 		pill("P", "Pause", th.Yellow)
+	if hasUpdate {
+		full += pill("U", "Update", th.Green)
+	}
 	if ansi.StringWidth(full) <= w {
 		return full
 	}
@@ -3323,6 +3657,9 @@ func renderFooter(w int, sortByWatts, showRailVA bool, governor, defaultGov stri
 		pill("V", "V/A", th.Cyan) +
 		pill("R", "reset", th.Cyan) +
 		pill("P", "pause", th.Yellow)
+	if hasUpdate {
+		compact += pill("U", "update", th.Green)
+	}
 	if ansi.StringWidth(compact) <= w {
 		return compact
 	}
@@ -3334,11 +3671,36 @@ func renderFooter(w int, sortByWatts, showRailVA bool, governor, defaultGov stri
 		pill("V", "V/A", th.Cyan) +
 		pill("T", "theme", th.Accent) +
 		pill("P", "pause", th.Yellow)
+	if hasUpdate {
+		tiny += pill("U", "update", th.Green)
+	}
 	if ansi.StringWidth(tiny) <= w {
 		return tiny
 	}
 
-	plain := lipgloss.NewStyle().Foreground(th.Muted).Render("Q quit  M Fan Mode  B Stress Test  G gov  T theme  P pause")
+	if hasUpdate {
+		tightPill := func(k, desc string, c lipgloss.Color) string {
+			return lipgloss.NewStyle().Foreground(c).Bold(true).Render("["+k+"]") +
+				lipgloss.NewStyle().Foreground(th.Text).Render(" "+desc)
+		}
+		micro := tightPill("Q", "quit", th.Red) + " " +
+			tightPill("M", "fan", th.Green) + " " +
+			tightPill("B", "stress", th.Peach) + " " +
+			tightPill("G", "gov", govColor) + " " +
+			tightPill("V", "V/A", th.Cyan) + " " +
+			tightPill("T", "theme", th.Accent) + " " +
+			tightPill("P", "pause", th.Yellow) + " " +
+			tightPill("U", "update", th.Green)
+		if ansi.StringWidth(micro) <= w {
+			return micro
+		}
+	}
+
+	plainStr := "Q quit  M Fan Mode  B Stress Test  G gov  T theme  P pause"
+	if hasUpdate {
+		plainStr = "[U] update  " + plainStr
+	}
+	plain := lipgloss.NewStyle().Foreground(th.Muted).Render(plainStr)
 	if ansi.StringWidth(plain) <= w {
 		return plain
 	}
@@ -3901,6 +4263,7 @@ TUI Flags:
   --json              Print a single JSON snapshot and exit
   --demo              Force simulated Pi 5 telemetry
   --demo-warn         Simulate 3A PSU cap and throttle warnings in demo mode
+  --no-update-check   Disable startup update check (also PIVOLT_NO_UPDATE_CHECK=1)
 
 CLI Commands:
   status              One-shot summary (power, temps, clocks, fan, health)
@@ -3992,6 +4355,8 @@ func runCLI(args []string, stdout, stderr io.Writer) (handled bool, exitCode int
 			opts.jsonOut = true
 		case a == "--no-color" || a == "-no-color":
 			opts.noColor = true
+		case a == "--no-update-check" || a == "-no-update-check":
+			// TUI-only flag; ignored for one-shot CLI subcommands.
 		case a == "--version" || a == "-version" || a == "-v":
 			fmt.Fprintf(stdout, "PiVOLT %s\n", appVersion)
 			return true, 0
@@ -4755,6 +5120,7 @@ func main() {
 	demoWarn := flag.Bool("demo-warn", false, "Simulate 3A PSU cap and historical throttle warnings in demo mode")
 	jsonOut := flag.Bool("json", false, "Print a single telemetry snapshot as JSON and exit")
 	logPath := flag.String("log", "", "Stream telemetry snapshots to a CSV file")
+	noUpdateCheck := flag.Bool("no-update-check", false, "Disable startup update check")
 	flag.Parse()
 
 	refresh := *interval
@@ -4845,6 +5211,7 @@ func main() {
 			sessionStart:   time.Now(),
 			sortByWatts:    true,
 			showDemoNotice: !reader.IsPi5,
+			noUpdateCheck:  *noUpdateCheck || updateCheckDisabledByEnv(),
 		},
 		tea.WithAltScreen(),
 	)

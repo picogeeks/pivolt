@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1324,5 +1326,205 @@ func TestFormatHardwareErr(t *testing.T) {
 	gotSys := formatHardwareErr(sysErr)
 	if !strings.Contains(gotSys, "sudo") {
 		t.Errorf("expected sudo hint, got %q", gotSys)
+	}
+}
+
+func TestIsNewerVersion(t *testing.T) {
+	tests := []struct {
+		latest  string
+		current string
+		want    bool
+	}{
+		{"v0.5.1", "v0.5.0", true},
+		{"v0.6.0", "v0.5.0", true},
+		{"v1.0.0", "v0.9.9", true},
+		{"0.6.0", "v0.5.0", true},
+		{"v0.5.0", "v0.5.0-rc1", true},
+		{"v0.5.0", "v0.5.0", false},
+		{"v0.4.9", "v0.5.0", false},
+		{"v0.5.0-rc2", "v0.5.0", false},
+		{"invalid", "v0.5.0", false},
+		{"v0.6.0", "dev", false},
+	}
+	for _, tc := range tests {
+		if got := isNewerVersion(tc.latest, tc.current); got != tc.want {
+			t.Errorf("isNewerVersion(%q, %q) = %v, want %v", tc.latest, tc.current, got, tc.want)
+		}
+	}
+}
+
+func TestCheckUpdateCmd(t *testing.T) {
+	t.Run("newer version available", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ua := r.Header.Get("User-Agent"); !strings.HasPrefix(ua, "pivolt/") {
+				t.Errorf("expected User-Agent starting with pivolt/, got %q", ua)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"tag_name":"v0.6.0","html_url":"https://github.com/picogeeks/pivolt/releases/tag/v0.6.0"}`)
+		}))
+		defer srv.Close()
+
+		msg := checkUpdateCmd(srv.URL, "v0.5.0")()
+		um, ok := msg.(updateCheckMsg)
+		if !ok {
+			t.Fatalf("expected updateCheckMsg, got %T", msg)
+		}
+		if !um.available || um.latestVersion != "v0.6.0" || um.releaseURL != "https://github.com/picogeeks/pivolt/releases/tag/v0.6.0" {
+			t.Fatalf("unexpected updateCheckMsg: %+v", um)
+		}
+	})
+
+	t.Run("same or older version", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"tag_name":"v0.5.0","html_url":"https://github.com/picogeeks/pivolt/releases/tag/v0.5.0"}`)
+		}))
+		defer srv.Close()
+
+		um := checkUpdateCmd(srv.URL, "v0.5.0")().(updateCheckMsg)
+		if um.available {
+			t.Errorf("expected available=false for same version, got %+v", um)
+		}
+	})
+
+	t.Run("http error fails silently", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		um := checkUpdateCmd(srv.URL, "v0.5.0")().(updateCheckMsg)
+		if um.available {
+			t.Errorf("expected available=false on HTTP 500, got %+v", um)
+		}
+	})
+
+	t.Run("invalid json fails silently", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{not json`)
+		}))
+		defer srv.Close()
+
+		um := checkUpdateCmd(srv.URL, "v0.5.0")().(updateCheckMsg)
+		if um.available {
+			t.Errorf("expected available=false on invalid JSON, got %+v", um)
+		}
+	})
+
+	t.Run("unreachable server fails silently", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		url := srv.URL
+		srv.Close()
+
+		um := checkUpdateCmd(url, "v0.5.0")().(updateCheckMsg)
+		if um.available {
+			t.Errorf("expected available=false when unreachable, got %+v", um)
+		}
+	})
+}
+
+func TestUpdateCheckDisabledByEnv(t *testing.T) {
+	t.Setenv("PIVOLT_NO_UPDATE_CHECK", "")
+	if updateCheckDisabledByEnv() {
+		t.Fatal("expected false when PIVOLT_NO_UPDATE_CHECK is empty")
+	}
+	for _, val := range []string{"1", "true", "TRUE", "yes"} {
+		t.Setenv("PIVOLT_NO_UPDATE_CHECK", val)
+		if !updateCheckDisabledByEnv() {
+			t.Errorf("expected true for PIVOLT_NO_UPDATE_CHECK=%q", val)
+		}
+	}
+}
+
+func TestUpdateUIModalAndBadges(t *testing.T) {
+	m := demoModel(120, 32)
+	next, _ := m.Update(updateCheckMsg{
+		available:     true,
+		latestVersion: "v0.6.0",
+		releaseURL:    "https://github.com/picogeeks/pivolt/releases/tag/v0.6.0",
+	})
+	m = next.(model)
+
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "⬆ v0.6.0") {
+		t.Errorf("expected header update badge in view, got:\n%s", view)
+	}
+	if !strings.Contains(strings.ToLower(view), "[u] update") {
+		t.Errorf("expected [U] Update in footer, got:\n%s", view)
+	}
+
+	// Open update modal with 'u'
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	m = next.(model)
+	if !m.showUpdateModal {
+		t.Fatal("expected showUpdateModal=true after pressing 'u'")
+	}
+	modalView := ansi.Strip(m.View())
+	if !strings.Contains(modalView, "PiVOLT Update Available") {
+		t.Errorf("expected modal title in view, got:\n%s", modalView)
+	}
+	if !strings.Contains(modalView, pivoltInstallCmd) {
+		t.Errorf("expected install command in modal, got:\n%s", modalView)
+	}
+	if !strings.Contains(modalView, "https://github.com/picogeeks/pivolt/releases/tag/v0.6.0") {
+		t.Errorf("expected release URL in modal, got:\n%s", modalView)
+	}
+
+	if !strings.Contains(modalView, "[C] Copy Command") {
+		t.Errorf("expected [C] Copy Command action in modal, got:\n%s", modalView)
+	}
+
+	// Copy command with 'c' and verify confirmation message
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m = next.(model)
+	if cmd == nil {
+		t.Fatal("expected clipboard copy cmd after pressing 'c'")
+	}
+	next, _ = m.Update(updateCopiedMsg{})
+	m = next.(model)
+	copiedView := ansi.Strip(m.View())
+	if !strings.Contains(copiedView, "Copied command to clipboard") {
+		t.Errorf("expected copy confirmation in modal, got:\n%s", copiedView)
+	}
+
+	// Close with Esc, badge should remain
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(model)
+	if m.showUpdateModal {
+		t.Fatal("expected showUpdateModal=false after Esc")
+	}
+	if !m.hasVisibleUpdate() {
+		t.Fatal("expected update badge to remain visible after Esc")
+	}
+
+	// Re-open and dismiss with 'd'
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	m = next.(model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = next.(model)
+	if m.showUpdateModal || m.hasVisibleUpdate() {
+		t.Fatal("expected modal closed and badge dismissed after 'd'")
+	}
+	dismissedView := ansi.Strip(m.View())
+	if strings.Contains(dismissedView, "⬆ v0.6.0") || strings.Contains(dismissedView, "[U] Update") {
+		t.Errorf("expected no update badge or footer hint after dismissal")
+	}
+
+	// Verify smallest supported terminal sizes (80x24 stacked, 100x24 wide)
+	// still show both the header badge and [U] update in the footer.
+	for _, sz := range [][2]int{{80, 24}, {100, 24}} {
+		sm := demoModel(sz[0], sz[1])
+		nxt, _ := sm.Update(updateCheckMsg{
+			available:     true,
+			latestVersion: "v0.6.0",
+			releaseURL:    "https://github.com/picogeeks/pivolt/releases/tag/v0.6.0",
+		})
+		sm = nxt.(model)
+		sv := ansi.Strip(sm.View())
+		if !strings.Contains(sv, "⬆ v0.6.0") {
+			t.Errorf("%dx%d: expected header update badge in view, got:\n%s", sz[0], sz[1], sv)
+		}
+		if !strings.Contains(strings.ToLower(sv), "[u] update") {
+			t.Errorf("%dx%d: expected [U] update in footer, got:\n%s", sz[0], sz[1], sv)
+		}
 	}
 }
