@@ -3569,22 +3569,19 @@ func (m model) renderRailsContent(w, h int, th Theme) string {
 		gaps := len(railRows) - 1
 		if free > 0 && gaps > 0 {
 			baseGap := free / gaps
-			rem := free % gaps
-			spacedRows := make([]string, 0, rowsAvail)
-			spacedRows = append(spacedRows, rows[:headerRows]...)
-			for i, row := range railRows {
-				if i > 0 {
-					gap := baseGap
-					if i-1 < rem {
-						gap++
+			if baseGap > 0 {
+				spacedRows := make([]string, 0, rowsAvail)
+				spacedRows = append(spacedRows, rows[:headerRows]...)
+				for i, row := range railRows {
+					if i > 0 {
+						for j := 0; j < baseGap; j++ {
+							spacedRows = append(spacedRows, "")
+						}
 					}
-					for j := 0; j < gap; j++ {
-						spacedRows = append(spacedRows, "")
-					}
+					spacedRows = append(spacedRows, row)
 				}
-				spacedRows = append(spacedRows, row)
+				rows = spacedRows
 			}
-			rows = spacedRows
 		}
 	}
 

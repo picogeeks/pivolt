@@ -1551,3 +1551,26 @@ func TestQuitFromErrorScreenWithManualFan(t *testing.T) {
 		t.Fatalf("expected tea.QuitMsg, got %T", cmd())
 	}
 }
+
+func TestRailsSpacingIsUniform(t *testing.T) {
+	m := demoModel(140, 50)
+	// Pick a height where free % gaps != 0 (e.g., 12 rails -> 11 gaps, rowsAvail = 28 -> free = 15).
+	out := ansi.Strip(m.renderRailsContent(70, 30, themes[0]))
+	lines := strings.Split(out, "\n")
+
+	var railLineIdxs []int
+	for i, line := range lines {
+		if strings.Contains(line, "W") && strings.Contains(line, "%") && !strings.Contains(line, "SUBSYSTEM") {
+			railLineIdxs = append(railLineIdxs, i)
+		}
+	}
+	if len(railLineIdxs) < 3 {
+		t.Fatalf("expected multiple rail lines, got %d:\n%s", len(railLineIdxs), out)
+	}
+	expectedDelta := railLineIdxs[1] - railLineIdxs[0]
+	for i := 2; i < len(railLineIdxs); i++ {
+		if delta := railLineIdxs[i] - railLineIdxs[i-1]; delta != expectedDelta {
+			t.Fatalf("uneven spacing between rail rows %d and %d: got %d, want %d\n%s", i-1, i, delta, expectedDelta, out)
+		}
+	}
+}
