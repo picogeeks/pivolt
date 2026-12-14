@@ -1528,3 +1528,26 @@ func TestUpdateUIModalAndBadges(t *testing.T) {
 		}
 	}
 }
+
+func TestQuitFromErrorScreenWithManualFan(t *testing.T) {
+	m := demoModel(100, 30)
+	m.reader.FanMode = "MANUAL"
+	m.err = errors.New("vcgencmd pmic_read_adc failed: permission denied")
+
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "Press [Q] to quit.") {
+		t.Fatalf("expected error notice with quit prompt, got:\n%s", view)
+	}
+
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	updated := next.(model)
+	if updated.showQuitConfirm {
+		t.Fatal("expected Q on error screen to quit directly without opening quit confirm")
+	}
+	if cmd == nil {
+		t.Fatal("expected tea.Quit command when pressing Q on error screen")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg, got %T", cmd())
+	}
+}

@@ -1570,7 +1570,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch key {
 		case "q":
-			if m.reader != nil {
+			if m.err == nil && m.hasSnap && m.reader != nil {
 				fanMode, _ := m.reader.FanState()
 				govMod, _, _ := m.reader.GovernorModified()
 				if fanMode == "MANUAL" || govMod {
