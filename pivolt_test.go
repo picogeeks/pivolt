@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -1140,5 +1142,187 @@ func TestCurveLinesFollowsActualPWMDuringHysteresis(t *testing.T) {
 	m.snap.FanPWMPct = 50
 	if got := activeCurveStep(m.snap); got != -1 {
 		t.Errorf("MANUAL mode: activeCurveStep = %d, want -1", got)
+	}
+}
+
+func execCLITest(args ...string) (handled bool, code int, stdout, stderr string) {
+	var outBuf, errBuf bytes.Buffer
+	handled, code = runCLI(args, &outBuf, &errBuf)
+	return handled, code, outBuf.String(), errBuf.String()
+}
+
+func TestCLIFallbackToTUI(t *testing.T) {
+	cases := [][]string{
+		{},
+		{"--demo"},
+		{"--demo", "--demo-warn"},
+		{"--demo", "--json"},
+		{"--interval", "250ms", "--demo"},
+		{"--log", "out.csv", "--demo"},
+	}
+	for _, args := range cases {
+		handled, code, _, _ := execCLITest(args...)
+		if handled {
+			t.Errorf("args %v: expected handled=false (TUI/legacy path), got handled=true code=%d", args, code)
+		}
+	}
+}
+
+func TestCLISubcommandsDemo(t *testing.T) {
+	cases := []struct {
+		args     []string
+		wantText string
+	}{
+		{[]string{"version"}, appVersion},
+		{[]string{"--version"}, appVersion},
+		{[]string{"help"}, "CLI Commands:"},
+		{[]string{"help", "fan"}, "pivolt fan set"},
+		{[]string{"--demo", "status"}, "Health:"},
+		{[]string{"--demo", "power", "--rails"}, "Total Power:"},
+		{[]string{"--demo", "rails", "--sort", "name"}, "WATTS"},
+		{[]string{"--demo", "temp"}, "NVMe:"},
+		{[]string{"--demo", "clock"}, "Governor:"},
+		{[]string{"--demo", "health"}, "HEALTHY"},
+		{[]string{"--demo", "fan"}, "Mode:"},
+		{[]string{"--demo", "fan", "curve"}, "Thermal Fan Curve"},
+		{[]string{"--demo", "gov"}, "Available:"},
+		{[]string{"man", "--raw"}, ".TH PIVOLT 1"},
+	}
+	for _, tc := range cases {
+		handled, code, out, errOut := execCLITest(tc.args...)
+		if !handled || code != 0 {
+			t.Fatalf("args %v: handled=%v code=%d stderr=%q", tc.args, handled, code, errOut)
+		}
+		if !strings.Contains(out, tc.wantText) {
+			t.Errorf("args %v: stdout %q does not contain %q", tc.args, out, tc.wantText)
+		}
+	}
+}
+
+func TestCLIJSONOutputs(t *testing.T) {
+	cmds := [][]string{
+		{"status", "--demo", "--json"},
+		{"power", "--rails", "--demo", "--json"},
+		{"rails", "--demo", "--json"},
+		{"temp", "--demo", "--json"},
+		{"clock", "--demo", "--json"},
+		{"health", "--demo", "--json"},
+		{"fan", "--demo", "--json"},
+		{"fan", "curve", "--demo", "--json"},
+		{"gov", "--demo", "--json"},
+	}
+	for _, args := range cmds {
+		handled, code, out, errOut := execCLITest(args...)
+		if !handled || code != 0 {
+			t.Fatalf("args %v: handled=%v code=%d stderr=%q", args, handled, code, errOut)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+			t.Errorf("args %v: invalid JSON: %v\noutput:\n%s", args, err, out)
+		}
+	}
+}
+
+func TestCLIFanSetAndRestoreHint(t *testing.T) {
+	// Flag after positional argument should work
+	handled, code, out, errOut := execCLITest("fan", "set", "75", "--demo", "--no-color")
+	if !handled || code != 0 {
+		t.Fatalf("fan set 75 failed: handled=%v code=%d stderr=%q", handled, code, errOut)
+	}
+	if !strings.Contains(out, "MANUAL (75%)") || !strings.Contains(out, "pivolt --demo fan set auto") {
+		t.Errorf("expected MANUAL (75%%) and restore hint, got:\n%s", out)
+	}
+
+	// JSON includes restore_command
+	handled, code, out, _ = execCLITest("--demo", "fan", "set", "60", "--json")
+	if !handled || code != 0 {
+		t.Fatalf("fan set 60 --json failed: code=%d", code)
+	}
+	var payload struct {
+		Mode           string `json:"fan_mode"`
+		PWMPct         int    `json:"fan_pwm_pct"`
+		RestoreCommand string `json:"restore_command"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if payload.Mode != "MANUAL" || payload.PWMPct != 60 || payload.RestoreCommand != "pivolt --demo fan set auto" {
+		t.Errorf("unexpected JSON payload: %+v", payload)
+	}
+
+	// Setting auto omits restore hint
+	handled, code, out, _ = execCLITest("--demo", "fan", "set", "auto")
+	if !handled || code != 0 || strings.Contains(out, "Restore default") {
+		t.Errorf("fan set auto should succeed without restore hint, got code=%d out=%q", code, out)
+	}
+
+	// Invalid targets fail cleanly
+	for _, bad := range []string{"-1", "101", "fast"} {
+		handled, code, _, _ = execCLITest("--demo", "fan", "set", bad)
+		if !handled || code == 0 {
+			t.Errorf("fan set %q should fail, got handled=%v code=%d", bad, handled, code)
+		}
+	}
+}
+
+func TestCLIGovSetAndRestoreHint(t *testing.T) {
+	handled, code, out, errOut := execCLITest("--demo", "gov", "set", "performance", "--no-color")
+	if !handled || code != 0 {
+		t.Fatalf("gov set performance failed: code=%d stderr=%q", code, errOut)
+	}
+	if !strings.Contains(out, "performance") || !strings.Contains(out, "pivolt --demo gov set schedutil") {
+		t.Errorf("expected performance and restore hint, got:\n%s", out)
+	}
+
+	handled, code, out, _ = execCLITest("--demo", "gov", "set", "schedutil")
+	if !handled || code != 0 || strings.Contains(out, "Restore default") {
+		t.Errorf("gov set schedutil (default) should omit restore hint, got code=%d out=%q", code, out)
+	}
+
+	handled, code, _, _ = execCLITest("--demo", "gov", "set", "nonexistent")
+	if !handled || code == 0 {
+		t.Errorf("unknown governor should fail, got handled=%v code=%d", handled, code)
+	}
+}
+
+func TestCLIHealthStrictExitCodes(t *testing.T) {
+	handled, code, _, _ := execCLITest("--demo", "health", "--strict")
+	if !handled || code != 0 {
+		t.Errorf("healthy demo --strict: want code 0, got %d", code)
+	}
+
+	handled, code, _, _ = execCLITest("--demo", "--demo-warn", "health", "--strict")
+	if !handled || code != 1 {
+		t.Errorf("demo-warn --strict: want code 1, got %d", code)
+	}
+}
+
+func TestCLILogHeadless(t *testing.T) {
+	outFile := filepath.Join(t.TempDir(), "cli-log.csv")
+	handled, code, _, errOut := execCLITest("--demo", "log", "--out", outFile, "--interval", "100ms", "--count", "2")
+	if !handled || code != 0 {
+		t.Fatalf("cli log failed: code=%d stderr=%q", code, errOut)
+	}
+	b, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("reading logged CSV: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) != 3 {
+		t.Errorf("expected header + 2 sample rows (3 lines), got %d:\n%s", len(lines), string(b))
+	}
+}
+
+func TestFormatHardwareErr(t *testing.T) {
+	vcioErr := fmt.Errorf("vcgencmd pmic_read_adc failed: %w: Can't open device file: /dev/vcio", os.ErrPermission)
+	got := formatHardwareErr(vcioErr)
+	if !strings.Contains(got, "sudo") || !strings.Contains(got, "/dev/vcio") {
+		t.Errorf("expected sudo and /dev/vcio hint, got %q", got)
+	}
+
+	sysErr := fmt.Errorf("open /sys/class/hwmon/hwmon0/pwm1: %w", os.ErrPermission)
+	gotSys := formatHardwareErr(sysErr)
+	if !strings.Contains(gotSys, "sudo") {
+		t.Errorf("expected sudo hint, got %q", gotSys)
 	}
 }

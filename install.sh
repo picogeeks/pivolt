@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/picogeeks/pivolt/main/install.sh | sh
 #
 # Environment:
-#   PIVOLT_VERSION   latest (default) or a release tag such as v0.4.0
+#   PIVOLT_VERSION   latest (default) or a release tag such as v0.5.0
 #   INSTALL_DIR      installation directory (default: /usr/local/bin)
 #   NO_COLOR         disable ANSI colours when set
 
@@ -188,7 +188,7 @@ resolve_version() {
   api_url="https://api.github.com/repos/${REPO}/releases/latest"
   tag=$(fetch_stdout "$api_url" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   if [ -z "$tag" ]; then
-    err "Could not determine latest release version from ${api_url}. Set PIVOLT_VERSION=v0.4.0 or install from source."
+    err "Could not determine latest release version from ${api_url}. Set PIVOLT_VERSION=v0.5.0 or install from source."
   fi
   printf '%s' "$tag"
 }
@@ -265,6 +265,22 @@ main() {
   fi
 
   ok_row 'Installed' "${INSTALL_DIR}/${BINARY_NAME}"
+
+  case "$INSTALL_DIR" in
+    "$HOME"/*) man_dir="${HOME}/.local/share/man/man1" ;;
+    *) man_dir="/usr/local/share/man/man1" ;;
+  esac
+  if "${INSTALL_DIR}/${BINARY_NAME}" man --raw > "${tmp_dir}/pivolt.1" 2>/dev/null; then
+    if [ -w "$man_dir" ] || { [ ! -e "$man_dir" ] && [ -w "$(dirname "$man_dir")" ]; }; then
+      mkdir -p "$man_dir"
+      cp "${tmp_dir}/pivolt.1" "${man_dir}/pivolt.1"
+      ok_row 'Man page' "${man_dir}/pivolt.1"
+    elif need_cmd sudo; then
+      if sudo mkdir -p "$man_dir" && sudo cp "${tmp_dir}/pivolt.1" "${man_dir}/pivolt.1"; then
+        ok_row 'Man page' "${man_dir}/pivolt.1"
+      fi
+    fi
+  fi
   printf '\n'
 
   case ":${PATH:-}:" in

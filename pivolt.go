@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/binary"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"os"
@@ -28,7 +31,10 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const appVersion = "v0.4.0"
+const appVersion = "v0.5.0"
+
+//go:embed pivolt.1
+var embeddedManPage string
 
 // --- Color Themes ---
 
@@ -582,7 +588,25 @@ func (hr *HardwareReader) SetFan(mode string, pwmPct int) error {
 func (hr *HardwareReader) runVcgencmd(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, hr.VcgencmdPath, args...).Output()
+	cmd := exec.CommandContext(ctx, hr.VcgencmdPath, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(string(out))
+		}
+		if firstLine, _, ok := strings.Cut(msg, "\n"); ok {
+			msg = strings.TrimSpace(firstLine)
+		}
+		if strings.Contains(msg, "/dev/vcio") || strings.Contains(strings.ToLower(msg), "permission") {
+			return string(out), fmt.Errorf("%w: %s", os.ErrPermission, msg)
+		}
+		if msg != "" {
+			return string(out), fmt.Errorf("%w: %s", err, msg)
+		}
+	}
 	return string(out), err
 }
 
@@ -3725,7 +3749,1007 @@ func (l *csvLogger) Close() error {
 	return nil
 }
 
+// --- Unified CLI ---
+
+type cliOptions struct {
+	demo     bool
+	demoWarn bool
+	jsonOut  bool
+	noColor  bool
+	stdout   io.Writer
+	stderr   io.Writer
+}
+
+type cliStylist struct {
+	color bool
+	th    Theme
+}
+
+func newCLIStylist(opts *cliOptions) cliStylist {
+	useColor := false
+	if !opts.noColor && !opts.jsonOut && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" {
+		if f, ok := opts.stdout.(*os.File); ok {
+			if info, err := f.Stat(); err == nil && (info.Mode()&os.ModeCharDevice) != 0 {
+				useColor = true
+			}
+		}
+	}
+	return cliStylist{color: useColor, th: themes[0]}
+}
+
+func (s cliStylist) paint(c lipgloss.Color, bold bool, text string) string {
+	if !s.color {
+		return text
+	}
+	st := lipgloss.NewStyle().Foreground(c)
+	if bold {
+		st = st.Bold(true)
+	}
+	return st.Render(text)
+}
+
+func (s cliStylist) title(text string) string  { return s.paint(s.th.Primary, true, text) }
+func (s cliStylist) label(text string) string  { return s.paint(s.th.Muted, false, text) }
+func (s cliStylist) value(text string) string  { return s.paint(s.th.Text, true, text) }
+func (s cliStylist) muted(text string) string  { return s.paint(s.th.Muted, false, text) }
+func (s cliStylist) green(text string) string  { return s.paint(s.th.Green, true, text) }
+func (s cliStylist) yellow(text string) string { return s.paint(s.th.Yellow, true, text) }
+func (s cliStylist) red(text string) string    { return s.paint(s.th.Red, true, text) }
+func (s cliStylist) cyan(text string) string   { return s.paint(s.th.Cyan, false, text) }
+func (s cliStylist) cmd(text string) string    { return s.paint(s.th.Accent, true, text) }
+
+func registerGlobalCLIFlags(fs *flag.FlagSet, opts *cliOptions) {
+	fs.BoolVar(&opts.demo, "demo", opts.demo, "Force simulated Pi 5 telemetry")
+	fs.BoolVar(&opts.demoWarn, "demo-warn", opts.demoWarn, "Simulate 3A PSU cap and historical throttle warnings in demo mode")
+	fs.BoolVar(&opts.jsonOut, "json", opts.jsonOut, "Emit structured JSON output")
+	fs.BoolVar(&opts.noColor, "no-color", opts.noColor, "Disable ANSI color output")
+}
+
+// reorderFlagsFirst moves known flags (and their values when non-boolean) ahead
+// of positional arguments so flags work whether placed before or after args.
+func reorderFlagsFirst(fs *flag.FlagSet, args []string) []string {
+	var flagsPart, posPart []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			posPart = append(posPart, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flagsPart = append(flagsPart, a)
+			name := strings.TrimLeft(a, "-")
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				continue
+			}
+			if f := fs.Lookup(name); f != nil {
+				if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+					continue
+				}
+				if i+1 < len(args) {
+					i++
+					flagsPart = append(flagsPart, args[i])
+				}
+			}
+			continue
+		}
+		posPart = append(posPart, a)
+	}
+	return append(flagsPart, posPart...)
+}
+
+func parseSubcommandFlags(fs *flag.FlagSet, opts *cliOptions, args []string) (int, bool) {
+	fs.SetOutput(opts.stderr)
+	registerGlobalCLIFlags(fs, opts)
+	ordered := reorderFlagsFirst(fs, args)
+	if err := fs.Parse(ordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0, false
+		}
+		return 1, false
+	}
+	return 0, true
+}
+
+func writeJSON(w io.Writer, v any) int {
+	out, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return 1
+	}
+	fmt.Fprintln(w, string(out))
+	return 0
+}
+
+func formatHardwareErr(err error) string {
+	if errors.Is(err, os.ErrPermission) || os.IsPermission(err) {
+		if strings.Contains(err.Error(), "/dev/vcio") {
+			return fmt.Sprintf("%v\nHint: run with sudo, or grant 'video' group access to /dev/vcio (see README.md).", err)
+		}
+		return fmt.Sprintf("%v\nHint: try running with sudo.", err)
+	}
+	return err.Error()
+}
+
+func restoreCommandHint(demo bool, subcmd ...string) string {
+	var parts []string
+	if !demo {
+		parts = append(parts, "sudo")
+	}
+	parts = append(parts, "pivolt")
+	if demo {
+		parts = append(parts, "--demo")
+	}
+	parts = append(parts, subcmd...)
+	return strings.Join(parts, " ")
+}
+
+func newCLIReader(opts *cliOptions) *HardwareReader {
+	r := NewHardwareReader(opts.demo)
+	r.DemoWarn = opts.demoWarn
+	return r
+}
+
+func printRootHelp(w io.Writer) {
+	fmt.Fprintf(w, `PiVOLT %s — Raspberry Pi 5 power telemetry, diagnostics & fan control
+
+Usage:
+  pivolt [tui flags]                     Launch interactive TUI dashboard
+  pivolt [global flags] <command> ...    Run a CLI command (no TUI overhead)
+
+TUI Flags:
+  --interval <dur>    Telemetry refresh interval (default 1s, min 100ms)
+  --log <path>        Stream telemetry to CSV while running TUI
+  --json              Print a single JSON snapshot and exit
+  --demo              Force simulated Pi 5 telemetry
+  --demo-warn         Simulate 3A PSU cap and throttle warnings in demo mode
+
+CLI Commands:
+  status              One-shot summary (power, temps, clocks, fan, health)
+  power               Total board wattage, EXT5V rail, and USB-PD limit
+  rails               Per-rail PMIC breakdown (V, A, W, %%)
+  temp                CPU, PMIC, and NVMe temperatures + PCIe link gen
+  clock               ARM CPU & V3D GPU frequencies + active CPU governor
+  health              Decode throttle/undervolt flags (--strict for exit code)
+  fan [status|set|curve]
+                      Inspect fan state, thermal curve, or set auto / 0..100%%
+  gov [get|list|set]  Inspect or set CPU scaling governor
+  log                 Headless CSV telemetry logging (no TUI)
+  man                 Display the pivolt(1) manual page
+  version             Print version and exit
+  help [command]      Show help for pivolt or a specific command
+
+Global CLI Flags (valid before or after subcommand):
+  --demo              Use simulated Pi 5 telemetry
+  --demo-warn         Simulate 3A PSU cap and historical throttle warnings
+  --json              Output structured JSON
+  --no-color          Disable ANSI colors (also respects NO_COLOR)
+
+Notes:
+  * CLI set commands (fan set, gov set) persist after exit and print the
+    exact copy-pasteable command to restore the default state.
+  * Read-only commands work without sudo (user in 'video' group).
+    Hardware writes (fan set, gov set) typically require sudo.
+
+Run 'pivolt help <command>' or 'pivolt <command> --help' for details.
+`, appVersion)
+}
+
+func printSubcommandHelp(w io.Writer, cmd string) bool {
+	switch cmd {
+	case "status":
+		fmt.Fprintln(w, "Usage: pivolt status [--json] [--no-color] [--demo] [--demo-warn]\n\nPrint a one-shot summary of power, EXT5V/USB-PD, temperatures, clocks, governor, fan, and health.")
+	case "power":
+		fmt.Fprintln(w, "Usage: pivolt power [--rails] [--sort watts|name] [--json] [--no-color] [--demo] [--demo-warn]\n\nShow total board wattage, EXT5V input voltage, and USB-PD negotiated limit (5A PD vs 3A Cap).\nPass --rails to include the per-rail PMIC breakdown.")
+	case "rails":
+		fmt.Fprintln(w, "Usage: pivolt rails [--sort watts|name] [--json] [--no-color] [--demo] [--demo-warn]\n\nShow per-rail PMIC voltage, current, wattage, and share percentage.")
+	case "temp":
+		fmt.Fprintln(w, "Usage: pivolt temp [--json] [--no-color] [--demo]\n\nShow CPU, PMIC, and NVMe temperatures alongside negotiated PCIe link generation.")
+	case "clock":
+		fmt.Fprintln(w, "Usage: pivolt clock [--json] [--no-color] [--demo]\n\nShow ARM CPU frequency, V3D GPU frequency, and active CPU scaling governor.")
+	case "health":
+		fmt.Fprintln(w, "Usage: pivolt health [--strict] [--json] [--no-color] [--demo] [--demo-warn]\n\nDecode active and historical Raspberry Pi firmware throttling/undervoltage flags.\nWith --strict: exit 0 if healthy, 1 on past-only warnings, 2 on active issues.")
+	case "fan":
+		fmt.Fprintln(w, `Usage:
+  pivolt fan [status] [--json] [--no-color] [--demo]
+  pivolt fan set <auto|0..100> [--json] [--no-color] [--demo]
+  pivolt fan curve [--json] [--no-color] [--demo]
+
+Inspect or control the Raspberry Pi 5 PWM active cooler.
+Manual fan changes persist after exit and print the command to restore AUTO mode.`)
+	case "gov":
+		fmt.Fprintln(w, `Usage:
+  pivolt gov [get|list] [--json] [--no-color] [--demo]
+  pivolt gov set <governor> [--json] [--no-color] [--demo]
+
+Inspect or set the CPU scaling governor (e.g. ondemand, schedutil, powersave, performance).
+Governor changes persist after exit and print the command to restore the default governor.`)
+	case "log":
+		fmt.Fprintln(w, "Usage: pivolt log [--out path] [--interval dur] [--count N] [--demo]\n\nStream telemetry snapshots to a CSV file headlessly without starting the TUI.\nDefaults: --out pivolt-telemetry.csv --interval 1s --count 0 (until interrupted).")
+	case "man":
+		fmt.Fprintln(w, "Usage: pivolt man [--raw]\n\nDisplay the pivolt(1) manual page (opens in man(1) on TTY, or prints raw roff with --raw).")
+	case "version":
+		fmt.Fprintln(w, "Usage: pivolt version\n\nPrint the PiVOLT version and exit.")
+	default:
+		return false
+	}
+	return true
+}
+
+// runCLI inspects args and executes CLI subcommands without starting the TUI.
+// It returns handled=false when pivolt should proceed to normal TUI (or legacy --json) startup.
+func runCLI(args []string, stdout, stderr io.Writer) (handled bool, exitCode int) {
+	opts := cliOptions{stdout: stdout, stderr: stderr}
+
+	var subcmd string
+	var subArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--demo" || a == "-demo":
+			opts.demo = true
+		case a == "--demo-warn" || a == "-demo-warn":
+			opts.demoWarn = true
+		case a == "--json" || a == "-json":
+			opts.jsonOut = true
+		case a == "--no-color" || a == "-no-color":
+			opts.noColor = true
+		case a == "--version" || a == "-version" || a == "-v":
+			fmt.Fprintf(stdout, "PiVOLT %s\n", appVersion)
+			return true, 0
+		case a == "--help" || a == "-help" || a == "-h":
+			printRootHelp(stdout)
+			return true, 0
+		case a == "--interval" || a == "-interval" || a == "--log" || a == "-log":
+			// TUI-only flags with a value argument; skip value so they don't look like a subcommand.
+			if i+1 < len(args) {
+				i++
+			}
+		case strings.HasPrefix(a, "--interval=") || strings.HasPrefix(a, "-interval=") ||
+			strings.HasPrefix(a, "--log=") || strings.HasPrefix(a, "-log="):
+			// TUI-only flag with inline value.
+		case strings.HasPrefix(a, "-"):
+			// Unknown flag with no subcommand: let standard flag.Parse() in main() handle it.
+			return false, 0
+		default:
+			subcmd = a
+			subArgs = args[i+1:]
+			i = len(args)
+		}
+	}
+
+	if subcmd == "" {
+		return false, 0
+	}
+
+	switch subcmd {
+	case "version":
+		fmt.Fprintf(stdout, "PiVOLT %s\n", appVersion)
+		return true, 0
+	case "help":
+		if len(subArgs) > 0 && printSubcommandHelp(stdout, subArgs[0]) {
+			return true, 0
+		}
+		printRootHelp(stdout)
+		return true, 0
+	case "status":
+		return true, cliStatus(&opts, subArgs)
+	case "power":
+		return true, cliPower(&opts, subArgs)
+	case "rails":
+		return true, cliRails(&opts, subArgs)
+	case "temp":
+		return true, cliTemp(&opts, subArgs)
+	case "clock":
+		return true, cliClock(&opts, subArgs)
+	case "health":
+		return true, cliHealth(&opts, subArgs)
+	case "fan":
+		return true, cliFan(&opts, subArgs)
+	case "gov", "governor":
+		return true, cliGov(&opts, subArgs)
+	case "log":
+		return true, cliLog(&opts, subArgs)
+	case "man":
+		return true, cliMan(&opts, subArgs)
+	default:
+		fmt.Fprintf(stderr, "Unknown command %q. Run 'pivolt help' for usage.\n", subcmd)
+		return true, 1
+	}
+}
+
+func cliStatus(opts *cliOptions, args []string) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.Usage = func() { printSubcommandHelp(opts.stderr, "status") }
+	if code, ok := parseSubcommandFlags(fs, opts, args); !ok {
+		return code
+	}
+
+	reader := newCLIReader(opts)
+	snap, err := reader.Read()
+	if err != nil {
+		fmt.Fprintf(opts.stderr, "Error reading telemetry: %s\n", formatHardwareErr(err))
+		return 1
+	}
+	if opts.jsonOut {
+		out, err := snapshotJSON(snap)
+		if err != nil {
+			fmt.Fprintf(opts.stderr, "Error encoding JSON: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(opts.stdout, string(out))
+		return 0
+	}
+
+	st := newCLIStylist(opts)
+	modeTag := ""
+	if snap.IsDemo {
+		modeTag = " " + st.yellow("[DEMO]")
+	}
+	fmt.Fprintf(opts.stdout, "%s%s\n", st.title(fmt.Sprintf("%s • PiVOLT %s", snap.BoardModel, appVersion)), modeTag)
+
+	pdLabel := formatUSBPDLabel(snap.MaxCurrentMA)
+	if pdLabel == "" {
+		pdLabel = "unknown"
+	}
+	fmt.Fprintf(opts.stdout, "  %-10s %s  (%s, %s)\n",
+		st.label("Power:"),
+		st.value(fmt.Sprintf("%.2f W", snap.TotalWatts())),
+		fmt.Sprintf("EXT5V %.3f V", snap.Ext5V),
+		pdLabel,
+	)
+
+	cpuTempStr := "N/A"
+	if snap.CPUTempOK {
+		cpuTempStr = fmt.Sprintf("%.1f°C", snap.CPUTemp)
+	}
+	pmicTempStr := "N/A"
+	if snap.PMICTempOK {
+		pmicTempStr = fmt.Sprintf("%.1f°C", snap.PMICTemp)
+	}
+	nvmeTempStr := "N/A"
+	if snap.NVMeTempOK {
+		nvmeTempStr = fmt.Sprintf("%.1f°C", snap.NVMeTemp)
+		if snap.PCIeGen != "" {
+			nvmeTempStr += " (" + snap.PCIeGen + ")"
+		}
+	}
+	fmt.Fprintf(opts.stdout, "  %-10s CPU %s  |  PMIC %s  |  NVMe %s\n",
+		st.label("Temps:"), cpuTempStr, pmicTempStr, nvmeTempStr)
+
+	govStr := snap.CPUGovernor
+	if govStr == "" {
+		govStr = "unknown"
+	}
+	fmt.Fprintf(opts.stdout, "  %-10s ARM %s  |  V3D %s  |  Gov %s\n",
+		st.label("Clocks:"), formatFreqHz(snap.ARMFreqHz), formatFreqHz(snap.V3DFreqHz), st.cyan(govStr))
+
+	fanStr := fmt.Sprintf("%s (%d%%", snap.FanMode, snap.FanPWMPct)
+	if snap.HasFanRPM || snap.IsDemo {
+		fanStr += fmt.Sprintf(", %d RPM", snap.FanRPM)
+	}
+	fanStr += ")"
+	fmt.Fprintf(opts.stdout, "  %-10s %s\n", st.label("Fan:"), fanStr)
+
+	healthText, healthColor := decodeHealth(snap.ThrottledRaw, st.th)
+	if snap.ThrottledRaw != 0 {
+		healthText += fmt.Sprintf(" (0x%x)", snap.ThrottledRaw)
+	}
+	fmt.Fprintf(opts.stdout, "  %-10s %s\n", st.label("Health:"), st.paint(healthColor, true, healthText))
+	return 0
+}
+
+func sortRailsSlice(rails []RailReading, sortBy string) []RailReading {
+	out := make([]RailReading, len(rails))
+	copy(out, rails)
+	if sortBy == "name" {
+		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	} else {
+		sort.Slice(out, func(i, j int) bool {
+			wi, wj := out[i].Watts(), out[j].Watts()
+			if wi == wj {
+				return out[i].Name < out[j].Name
+			}
+			return wi > wj
+		})
+	}
+	return out
+}
+
+func printRailsTable(w io.Writer, st cliStylist, rails []RailReading, totalW float64, sortBy string) {
+	sorted := sortRailsSlice(rails, sortBy)
+	fmt.Fprintf(w, "  %-16s %8s %8s %9s %7s\n",
+		st.label("RAIL"), st.label("VOLTS"), st.label("AMPS"), st.label("WATTS"), st.label("SHARE"))
+	for _, r := range sorted {
+		watts := r.Watts()
+		pct := 0.0
+		if totalW > 0 {
+			pct = (watts / totalW) * 100.0
+		}
+		name := r.Name
+		if r.Label != "" && r.Label != r.Name {
+			name = r.Label
+		}
+		fmt.Fprintf(w, "  %-16s %7.3fV %7.3fA %8.3fW %6.1f%%\n",
+			name, r.Volts, r.Amps, watts, pct)
+	}
+}
+
+func cliPower(opts *cliOptions, args []string) int {
+	fs := flag.NewFlagSet("power", flag.ContinueOnError)
+	fs.Usage = func() { printSubcommandHelp(opts.stderr, "power") }
+	withRails := fs.Bool("rails", false, "Include per-rail PMIC breakdown")
+	sortBy := fs.String("sort", "watts", "Sort rails by watts or name")
+	if code, ok := parseSubcommandFlags(fs, opts, args); !ok {
+		return code
+	}
+
+	reader := newCLIReader(opts)
+	snap, err := reader.Read()
+	if err != nil {
+		fmt.Fprintf(opts.stderr, "Error reading telemetry: %s\n", formatHardwareErr(err))
+		return 1
+	}
+
+	totalW := snap.TotalWatts()
+	pdLabel := formatUSBPDLabel(snap.MaxCurrentMA)
+	if opts.jsonOut {
+		payload := struct {
+			TotalWatts   float64    `json:"total_watts"`
+			Ext5VVolts   float64    `json:"ext5v_volts"`
+			MaxCurrentMA int        `json:"max_current_ma"`
+			USBPD        string     `json:"usb_pd,omitempty"`
+			Rails        []jsonRail `json:"rails,omitempty"`
+		}{
+			TotalWatts:   math.Round(totalW*10000) / 10000,
+			Ext5VVolts:   snap.Ext5V,
+			MaxCurrentMA: snap.MaxCurrentMA,
+			USBPD:        pdLabel,
+		}
+		if *withRails {
+			for _, r := range sortRailsSlice(snap.Rails, *sortBy) {
+				payload.Rails = append(payload.Rails, jsonRail{
+					Name:  r.Name,
+					Label: r.Label,
+					Volts: r.Volts,
+					Amps:  r.Amps,
+					Watts: math.Round(r.Watts()*10000) / 10000,
+				})
+			}
+		}
+		return writeJSON(opts.stdout, payload)
+	}
+
+	st := newCLIStylist(opts)
+	if pdLabel == "" {
+		pdLabel = "unknown"
+	}
+	fmt.Fprintf(opts.stdout, "%s %s\n", st.label("Total Power:"), st.value(fmt.Sprintf("%.2f W", totalW)))
+	fmt.Fprintf(opts.stdout, "%s %.3f V\n", st.label("EXT5V Input:"), snap.Ext5V)
+	fmt.Fprintf(opts.stdout, "%s %s (%d mA)\n", st.label("USB-PD Cap: "), pdLabel, snap.MaxCurrentMA)
+	if *withRails {
+		fmt.Fprintln(opts.stdout)
+		printRailsTable(opts.stdout, st, snap.Rails, totalW, *sortBy)
+	}
+	return 0
+}
+
+func cliRails(opts *cliOptions, args []string) int {
+	fs := flag.NewFlagSet("rails", flag.ContinueOnError)
+	fs.Usage = func() { printSubcommandHelp(opts.stderr, "rails") }
+	sortBy := fs.String("sort", "watts", "Sort rails by watts or name")
+	if code, ok := parseSubcommandFlags(fs, opts, args); !ok {
+		return code
+	}
+
+	reader := newCLIReader(opts)
+	snap, err := reader.Read()
+	if err != nil {
+		fmt.Fprintf(opts.stderr, "Error reading telemetry: %s\n", formatHardwareErr(err))
+		return 1
+	}
+	totalW := snap.TotalWatts()
+	sorted := sortRailsSlice(snap.Rails, *sortBy)
+
+	if opts.jsonOut {
+		rails := make([]jsonRail, 0, len(sorted))
+		for _, r := range sorted {
+			rails = append(rails, jsonRail{
+				Name:  r.Name,
+				Label: r.Label,
+				Volts: r.Volts,
+				Amps:  r.Amps,
+				Watts: math.Round(r.Watts()*10000) / 10000,
+			})
+		}
+		return writeJSON(opts.stdout, struct {
+			TotalWatts float64    `json:"total_watts"`
+			Rails      []jsonRail `json:"rails"`
+		}{
+			TotalWatts: math.Round(totalW*10000) / 10000,
+			Rails:      rails,
+		})
+	}
+
+	st := newCLIStylist(opts)
+	fmt.Fprintf(opts.stdout, "%s %s\n", st.label("Total Power:"), st.value(fmt.Sprintf("%.2f W", totalW)))
+	printRailsTable(opts.stdout, st, sorted, totalW, *sortBy)
+	return 0
+}
+
+func cliTemp(opts *cliOptions, args []string) int {
+	fs := flag.NewFlagSet("temp", flag.ContinueOnError)
+	fs.Usage = func() { printSubcommandHelp(opts.stderr, "temp") }
+	if code, ok := parseSubcommandFlags(fs, opts, args); !ok {
+		return code
+	}
+
+	reader := newCLIReader(opts)
+	snap, err := reader.Read()
+	if err != nil {
+		fmt.Fprintf(opts.stderr, "Error reading telemetry: %s\n", formatHardwareErr(err))
+		return 1
+	}
+	optFloat := func(v float64, ok bool) *float64 {
+		if !ok {
+			return nil
+		}
+		val := math.Round(v*100) / 100
+		return &val
+	}
+
+	if opts.jsonOut {
+		return writeJSON(opts.stdout, struct {
+			CPUTempC  *float64 `json:"cpu_temp_c"`
+			PMICTempC *float64 `json:"pmic_temp_c"`
+			NVMeTempC *float64 `json:"nvme_temp_c"`
+			PCIeGen   string   `json:"pcie_gen,omitempty"`
+		}{
+			CPUTempC:  optFloat(snap.CPUTemp, snap.CPUTempOK),
+			PMICTempC: optFloat(snap.PMICTemp, snap.PMICTempOK),
+			NVMeTempC: optFloat(snap.NVMeTemp, snap.NVMeTempOK),
+			PCIeGen:   snap.PCIeGen,
+		})
+	}
+
+	st := newCLIStylist(opts)
+	fmtTemp := func(v float64, ok bool) string {
+		if !ok {
+			return st.muted("N/A")
+		}
+		return st.value(fmt.Sprintf("%.1f°C", v))
+	}
+	fmt.Fprintf(opts.stdout, "%-8s %s\n", st.label("CPU:"), fmtTemp(snap.CPUTemp, snap.CPUTempOK))
+	fmt.Fprintf(opts.stdout, "%-8s %s\n", st.label("PMIC:"), fmtTemp(snap.PMICTemp, snap.PMICTempOK))
+	nvme := fmtTemp(snap.NVMeTemp, snap.NVMeTempOK)
+	if snap.PCIeGen != "" {
+		nvme += " " + st.muted("("+snap.PCIeGen+")")
+	}
+	fmt.Fprintf(opts.stdout, "%-8s %s\n", st.label("NVMe:"), nvme)
+	return 0
+}
+
+func cliClock(opts *cliOptions, args []string) int {
+	fs := flag.NewFlagSet("clock", flag.ContinueOnError)
+	fs.Usage = func() { printSubcommandHelp(opts.stderr, "clock") }
+	if code, ok := parseSubcommandFlags(fs, opts, args); !ok {
+		return code
+	}
+
+	reader := newCLIReader(opts)
+	snap, err := reader.Read()
+	if err != nil {
+		fmt.Fprintf(opts.stderr, "Error reading telemetry: %s\n", formatHardwareErr(err))
+		return 1
+	}
+
+	if opts.jsonOut {
+		return writeJSON(opts.stdout, struct {
+			ARMFreqHz   uint64 `json:"arm_freq_hz"`
+			V3DFreqHz   uint64 `json:"v3d_freq_hz"`
+			CPUGovernor string `json:"cpu_governor,omitempty"`
+		}{
+			ARMFreqHz:   snap.ARMFreqHz,
+			V3DFreqHz:   snap.V3DFreqHz,
+			CPUGovernor: snap.CPUGovernor,
+		})
+	}
+
+	st := newCLIStylist(opts)
+	gov := snap.CPUGovernor
+	if gov == "" {
+		gov = "unknown"
+	}
+	fmt.Fprintf(opts.stdout, "%-10s %s\n", st.label("ARM CPU:"), st.value(formatFreqHz(snap.ARMFreqHz)))
+	fmt.Fprintf(opts.stdout, "%-10s %s\n", st.label("V3D GPU:"), st.value(formatFreqHz(snap.V3DFreqHz)))
+	fmt.Fprintf(opts.stdout, "%-10s %s\n", st.label("Governor:"), st.cyan(gov))
+	return 0
+}
+
+func cliHealth(opts *cliOptions, args []string) int {
+	fs := flag.NewFlagSet("health", flag.ContinueOnError)
+	fs.Usage = func() { printSubcommandHelp(opts.stderr, "health") }
+	strict := fs.Bool("strict", false, "Exit non-zero if active (2) or past (1) throttle/PSU warnings exist")
+	if code, ok := parseSubcommandFlags(fs, opts, args); !ok {
+		return code
+	}
+
+	reader := newCLIReader(opts)
+	snap, err := reader.Read()
+	if err != nil {
+		fmt.Fprintf(opts.stderr, "Error reading telemetry: %s\n", formatHardwareErr(err))
+		return 1
+	}
+
+	st := newCLIStylist(opts)
+	text, color := decodeHealth(snap.ThrottledRaw, st.th)
+	activeMask := snap.ThrottledRaw & 0xF
+	pastMask := (snap.ThrottledRaw >> 16) & 0xF
+
+	exitCode := 0
+	if *strict {
+		if activeMask != 0 {
+			exitCode = 2
+		} else if snap.ThrottledRaw != 0 || pastMask != 0 || (snap.MaxCurrentMA > 0 && snap.MaxCurrentMA < 5000) {
+			exitCode = 1
+		}
+	}
+
+	if opts.jsonOut {
+		_ = writeJSON(opts.stdout, struct {
+			Healthy      bool   `json:"healthy"`
+			Summary      string `json:"summary"`
+			ThrottledRaw uint64 `json:"throttled_raw"`
+			ThrottledHex string `json:"throttled_hex"`
+			Ext5VVolts   float64 `json:"ext5v_volts"`
+			MaxCurrentMA int    `json:"max_current_ma"`
+		}{
+			Healthy:      snap.ThrottledRaw == 0,
+			Summary:      text,
+			ThrottledRaw: snap.ThrottledRaw,
+			ThrottledHex: fmt.Sprintf("0x%x", snap.ThrottledRaw),
+			Ext5VVolts:   snap.Ext5V,
+			MaxCurrentMA: snap.MaxCurrentMA,
+		})
+		return exitCode
+	}
+
+	if snap.ThrottledRaw != 0 {
+		fmt.Fprintf(opts.stdout, "%s %s\n", st.paint(color, true, text), st.muted(fmt.Sprintf("(0x%x)", snap.ThrottledRaw)))
+	} else {
+		fmt.Fprintln(opts.stdout, st.paint(color, true, text))
+	}
+	if pd := formatUSBPDLabel(snap.MaxCurrentMA); pd != "" {
+		fmt.Fprintf(opts.stdout, "%s %s (EXT5V %.3f V)\n", st.label("PSU:"), pd, snap.Ext5V)
+	}
+	return exitCode
+}
+
+func cliFan(opts *cliOptions, args []string) int {
+	sub := "status"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	}
+
+	fs := flag.NewFlagSet("fan", flag.ContinueOnError)
+	fs.Usage = func() { printSubcommandHelp(opts.stderr, "fan") }
+	if code, ok := parseSubcommandFlags(fs, opts, rest); !ok {
+		return code
+	}
+
+	reader := newCLIReader(opts)
+	st := newCLIStylist(opts)
+
+	switch sub {
+	case "status", "get":
+		snap, err := reader.Read()
+		if err != nil {
+			fmt.Fprintf(opts.stderr, "Error reading fan state: %s\n", formatHardwareErr(err))
+			return 1
+		}
+		if opts.jsonOut {
+			return writeJSON(opts.stdout, struct {
+				Mode   string `json:"fan_mode"`
+				PWMPct int    `json:"fan_pwm_pct"`
+				RPM    int    `json:"fan_rpm"`
+			}{
+				Mode:   snap.FanMode,
+				PWMPct: snap.FanPWMPct,
+				RPM:    snap.FanRPM,
+			})
+		}
+		fmt.Fprintf(opts.stdout, "%-8s %s\n", st.label("Mode:"), st.value(snap.FanMode))
+		fmt.Fprintf(opts.stdout, "%-8s %s\n", st.label("PWM:"), st.value(fmt.Sprintf("%d%%", snap.FanPWMPct)))
+		if snap.HasFanRPM || snap.IsDemo {
+			fmt.Fprintf(opts.stdout, "%-8s %s\n", st.label("RPM:"), st.value(fmt.Sprintf("%d", snap.FanRPM)))
+		}
+		return 0
+
+	case "curve":
+		steps := reader.CurveSteps
+		if opts.jsonOut {
+			return writeJSON(opts.stdout, struct {
+				Steps []CurveStep `json:"curve_steps"`
+			}{Steps: steps})
+		}
+		if len(steps) == 0 {
+			fmt.Fprintln(opts.stdout, st.muted("No Pi 5 thermal fan curve detected."))
+			return 0
+		}
+		fmt.Fprintln(opts.stdout, st.title("Pi 5 Thermal Fan Curve:"))
+		for _, c := range steps {
+			fmt.Fprintf(opts.stdout, "  >= %4.0f°C  ->  %3d%% (%s)\n", c.MinTemp, c.DutyPct, c.Label)
+		}
+		return 0
+
+	case "set":
+		pos := fs.Args()
+		if len(pos) != 1 {
+			fmt.Fprintln(opts.stderr, "Usage: pivolt fan set <auto|0..100>")
+			return 1
+		}
+		arg := strings.ToLower(strings.TrimSuffix(pos[0], "%"))
+		mode := "MANUAL"
+		pct := 0
+		if arg == "auto" {
+			mode = "AUTO"
+		} else {
+			v, err := strconv.Atoi(arg)
+			if err != nil || v < 0 || v > 100 {
+				fmt.Fprintf(opts.stderr, "Invalid fan target %q: expected 'auto' or an integer 0..100\n", pos[0])
+				return 1
+			}
+			pct = v
+		}
+		if err := reader.SetFan(mode, pct); err != nil {
+			fmt.Fprintf(opts.stderr, "Error setting fan: %s\n", formatHardwareErr(err))
+			return 1
+		}
+
+		restoreCmd := ""
+		if mode == "MANUAL" {
+			restoreCmd = restoreCommandHint(opts.demo, "fan", "set", "auto")
+		}
+		if opts.jsonOut {
+			return writeJSON(opts.stdout, struct {
+				Mode           string `json:"fan_mode"`
+				PWMPct         int    `json:"fan_pwm_pct"`
+				RestoreCommand string `json:"restore_command,omitempty"`
+			}{
+				Mode:           mode,
+				PWMPct:         pct,
+				RestoreCommand: restoreCmd,
+			})
+		}
+		if mode == "AUTO" {
+			fmt.Fprintf(opts.stdout, "%s Fan set to %s\n", st.green("✔"), st.value("AUTO"))
+		} else {
+			fmt.Fprintf(opts.stdout, "%s Fan set to %s (%d%%)\n", st.green("✔"), st.value("MANUAL"), pct)
+			fmt.Fprintf(opts.stdout, "  %s %s\n", st.label("Restore default:"), st.cmd(restoreCmd))
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(opts.stderr, "Unknown fan subcommand %q. Run 'pivolt help fan' for usage.\n", sub)
+		return 1
+	}
+}
+
+func cliGov(opts *cliOptions, args []string) int {
+	sub := "get"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	}
+
+	fs := flag.NewFlagSet("gov", flag.ContinueOnError)
+	fs.Usage = func() { printSubcommandHelp(opts.stderr, "gov") }
+	if code, ok := parseSubcommandFlags(fs, opts, rest); !ok {
+		return code
+	}
+
+	reader := newCLIReader(opts)
+	st := newCLIStylist(opts)
+
+	avail := reader.AvailGovs
+	if reader.DemoMode {
+		avail = preferredGovernors
+	}
+
+	switch sub {
+	case "get", "status", "list":
+		cur := reader.CurrentGov
+		if cur == "" {
+			cur = "unknown"
+		}
+		def := reader.DefaultGovernor()
+		if opts.jsonOut {
+			return writeJSON(opts.stdout, struct {
+				Current   string   `json:"current"`
+				Default   string   `json:"default,omitempty"`
+				Available []string `json:"available"`
+			}{
+				Current:   cur,
+				Default:   def,
+				Available: avail,
+			})
+		}
+		fmt.Fprintf(opts.stdout, "%-11s %s\n", st.label("Current:"), st.cyan(cur))
+		if def != "" {
+			fmt.Fprintf(opts.stdout, "%-11s %s\n", st.label("Default:"), def)
+		}
+		fmt.Fprintf(opts.stdout, "%-11s %s\n", st.label("Available:"), strings.Join(avail, ", "))
+		return 0
+
+	case "set":
+		pos := fs.Args()
+		if len(pos) != 1 {
+			fmt.Fprintln(opts.stderr, "Usage: pivolt gov set <governor>")
+			return 1
+		}
+		target := pos[0]
+		if !reader.HasGovernor(target) {
+			fmt.Fprintf(opts.stderr, "Invalid governor %q (available: %s)\n", target, strings.Join(avail, ", "))
+			return 1
+		}
+		if err := reader.SetGovernor(target); err != nil {
+			fmt.Fprintf(opts.stderr, "Error setting governor: %s\n", formatHardwareErr(err))
+			return 1
+		}
+
+		def := reader.DefaultGovernor()
+		restoreCmd := ""
+		if def != "" && target != def {
+			restoreCmd = restoreCommandHint(opts.demo, "gov", "set", def)
+		}
+		if opts.jsonOut {
+			return writeJSON(opts.stdout, struct {
+				Governor       string `json:"governor"`
+				Default        string `json:"default,omitempty"`
+				RestoreCommand string `json:"restore_command,omitempty"`
+			}{
+				Governor:       target,
+				Default:        def,
+				RestoreCommand: restoreCmd,
+			})
+		}
+		fmt.Fprintf(opts.stdout, "%s CPU governor set to %s\n", st.green("✔"), st.cyan(target))
+		if restoreCmd != "" {
+			fmt.Fprintf(opts.stdout, "  %s %s\n", st.label("Restore default:"), st.cmd(restoreCmd))
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(opts.stderr, "Unknown gov subcommand %q. Run 'pivolt help gov' for usage.\n", sub)
+		return 1
+	}
+}
+
+func cliLog(opts *cliOptions, args []string) int {
+	fs := flag.NewFlagSet("log", flag.ContinueOnError)
+	fs.Usage = func() { printSubcommandHelp(opts.stderr, "log") }
+	outPath := fs.String("out", "pivolt-telemetry.csv", "Output CSV file path")
+	interval := fs.Duration("interval", 1*time.Second, "Sampling interval (min 100ms)")
+	count := fs.Int("count", 0, "Number of samples to record (0 = unlimited)")
+	if code, ok := parseSubcommandFlags(fs, opts, args); !ok {
+		return code
+	}
+
+	refresh := *interval
+	if refresh < 100*time.Millisecond {
+		refresh = 100 * time.Millisecond
+	}
+
+	logger, err := newCSVLogger(*outPath)
+	if err != nil {
+		fmt.Fprintf(opts.stderr, "Error opening CSV log %q: %v\n", *outPath, err)
+		return 1
+	}
+	defer logger.Close()
+
+	reader := newCLIReader(opts)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	fmt.Fprintf(opts.stdout, "Logging telemetry to %s every %v", *outPath, refresh)
+	if *count > 0 {
+		fmt.Fprintf(opts.stdout, " (%d samples)", *count)
+	}
+	fmt.Fprintln(opts.stdout, "...")
+
+	written := 0
+	writeSample := func() bool {
+		snap, err := reader.Read()
+		if err != nil {
+			fmt.Fprintf(opts.stderr, "Error reading telemetry: %s\n", formatHardwareErr(err))
+			return false
+		}
+		if err := logger.Write(snap); err != nil {
+			fmt.Fprintf(opts.stderr, "Error writing CSV: %v\n", err)
+			return false
+		}
+		written++
+		return true
+	}
+
+	if !writeSample() {
+		return 1
+	}
+	if *count > 0 && written >= *count {
+		return 0
+	}
+
+	ticker := time.NewTicker(refresh)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-sigCh:
+			fmt.Fprintf(opts.stdout, "Stopped after %d samples.\n", written)
+			return 0
+		case <-ticker.C:
+			if !writeSample() {
+				return 1
+			}
+			if *count > 0 && written >= *count {
+				fmt.Fprintf(opts.stdout, "Done (%d samples).\n", written)
+				return 0
+			}
+		}
+	}
+}
+
+func cliMan(opts *cliOptions, args []string) int {
+	fs := flag.NewFlagSet("man", flag.ContinueOnError)
+	fs.Usage = func() { printSubcommandHelp(opts.stderr, "man") }
+	raw := fs.Bool("raw", false, "Print raw roff manual page source to stdout")
+	if code, ok := parseSubcommandFlags(fs, opts, args); !ok {
+		return code
+	}
+
+	isTTY := false
+	if f, ok := opts.stdout.(*os.File); ok {
+		if info, err := f.Stat(); err == nil && (info.Mode()&os.ModeCharDevice) != 0 {
+			isTTY = true
+		}
+	}
+	if *raw || !isTTY {
+		fmt.Fprint(opts.stdout, embeddedManPage)
+		return 0
+	}
+
+	if manBin, err := exec.LookPath("man"); err == nil {
+		tmp, err := os.CreateTemp("", "pivolt-*.1")
+		if err == nil {
+			tmpPath := tmp.Name()
+			_, writeErr := tmp.WriteString(embeddedManPage)
+			closeErr := tmp.Close()
+			if writeErr == nil && closeErr == nil {
+				cmd := exec.Command(manBin, tmpPath)
+				cmd.Stdin = os.Stdin
+				cmd.Stdout = os.Stdout
+				cmd.Stderr = os.Stderr
+				runErr := cmd.Run()
+				_ = os.Remove(tmpPath)
+				if runErr == nil {
+					return 0
+				}
+			} else {
+				_ = os.Remove(tmpPath)
+			}
+		}
+	}
+
+	fmt.Fprint(opts.stdout, embeddedManPage)
+	return 0
+}
+
 func main() {
+	if handled, code := runCLI(os.Args[1:], os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
+
 	interval := flag.Duration("interval", 1*time.Second, "Telemetry refresh interval")
 	demo := flag.Bool("demo", false, "Force simulated Pi 5 telemetry")
 	demoWarn := flag.Bool("demo-warn", false, "Simulate 3A PSU cap and historical throttle warnings in demo mode")
@@ -3744,7 +4768,7 @@ func main() {
 	if *jsonOut {
 		snap, err := reader.Read()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error reading telemetry: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error reading telemetry: %s\n", formatHardwareErr(err))
 			os.Exit(1)
 		}
 		out, err := snapshotJSON(snap)

@@ -1,0 +1,222 @@
+.TH PIVOLT 1 "December 2026" "PiVOLT v0.5.0" "User Commands"
+.SH NAME
+pivolt \- Raspberry Pi 5 power telemetry, thermal diagnostics, and PWM fan control
+.SH SYNOPSIS
+.B pivolt
+[\fI\,TUI FLAGS\/\fR]
+.br
+.B pivolt
+[\fI\,GLOBAL FLAGS\/\fR] \fI\,COMMAND\/\fR [\fI\,ARGS\/\fR] [\fI\,FLAGS\/\fR]
+.SH DESCRIPTION
+.B pivolt
+is a standalone single-binary Terminal User Interface (TUI) and unified Command Line Interface (CLI)
+for real-time
+.B Raspberry Pi 5
+power telemetry, PMIC rail inspection, USB-PD negotiation diagnostics, throttling/undervoltage health checks,
+NVMe temperature & PCIe link monitoring, CPU governor tuning, and active-cooler PWM fan control.
+.PP
+When invoked with no subcommand,
+.B pivolt
+launches the full-screen interactive TUI (unless
+.B \-\-json
+is passed). When invoked with a subcommand,
+.B pivolt
+runs in lightweight CLI mode, executes the requested read or control operation without starting the TUI,
+and exits immediately.
+.PP
+In CLI mode, hardware changes made via
+.B fan set
+or
+.B gov set
+persist after
+.B pivolt
+exits, and the command prints the exact command needed to restore the default state.
+.SH GLOBAL FLAGS
+Global flags may appear before or after the subcommand:
+.TP
+.B \-\-demo
+Force simulated Raspberry Pi 5 telemetry (works on any Linux or macOS machine).
+.TP
+.B \-\-demo\-warn
+Simulate a 3A USB-PD power supply cap and historical throttle warnings in demo mode.
+.TP
+.B \-\-json
+Emit structured JSON output instead of human-readable text.
+.TP
+.B \-\-no\-color
+Disable ANSI color output (also respected via the
+.B NO_COLOR
+environment variable or
+.BR TERM=dumb ).
+.SH TUI MODE
+Running
+.B pivolt
+without a subcommand launches the interactive dashboard.
+.TP
+.B \-\-interval \fI\,duration\/\fR
+Telemetry refresh interval (default
+.BR 1s ,
+minimum
+.BR 100ms ).
+.TP
+.B \-\-log \fI\,path\/\fR
+Stream telemetry snapshots to a CSV file while running the TUI.
+.TP
+.B \-\-json
+Print a single telemetry snapshot as JSON and exit (legacy shortcut).
+.SS TUI Keybindings
+.TP
+.B Q / Ctrl+C
+Quit (prompts to restore manual fan or modified governor if active).
+.TP
+.B M
+Toggle fan mode between AUTO and MANUAL.
+.TP
+.B + / \-
+Adjust manual fan PWM duty cycle by \(+-5%.
+.TP
+.B B
+Toggle built-in multi-core CPU stress test.
+.TP
+.B G
+Cycle CPU governor.
+.TP
+.B T
+Cycle color theme.
+.TP
+.B S / V
+Toggle PMIC rail sort order (Watts/Name) and view (W/% vs V/A).
+.TP
+.B R / P
+Reset session statistics / pause telemetry polling.
+.SH CLI COMMANDS
+.TP
+.B status
+Print a one-shot summary of board power, EXT5V, USB-PD limit, temperatures, clocks, governor, fan state, and health.
+.TP
+.B power \fR[\fB\-\-rails\fR] [\fB\-\-sort\fR \fI\,watts|name\/\fR]
+Show total board wattage, EXT5V rail voltage, and negotiated USB-PD current limit (5A PD vs 3A Cap).
+Pass
+.B \-\-rails
+to include the per-rail PMIC breakdown.
+.TP
+.B rails \fR[\fB\-\-sort\fR \fI\,watts|name\/\fR]
+Show the per-rail PMIC breakdown (rail name, volts, amps, watts, and share percentage).
+.TP
+.B temp
+Show CPU, PMIC, and NVMe temperatures alongside negotiated PCIe link generation.
+.TP
+.B clock
+Show ARM CPU frequency, V3D GPU frequency, and active CPU governor.
+.TP
+.B health \fR[\fB\-\-strict\fR]
+Decode active and historical Raspberry Pi firmware throttling/undervoltage flags in plain English with the raw hex bitmask.
+With
+.BR \-\-strict ,
+exits non-zero if any active or past warning is present (see
+.BR "EXIT STATUS" ).
+.TP
+.B fan \fR[\fBstatus\fR]
+Show current fan mode (AUTO or MANUAL), PWM duty percentage, and tachometer RPM.
+.TP
+.B fan set \fI\,auto|0..100\/\fR
+Set the active cooler to automatic thermal curve control
+.RB ( auto )
+or a manual PWM duty cycle percentage
+.RB ( 0
+to
+.BR 100 ).
+Prints the copy-pasteable command to restore automatic control.
+.TP
+.B fan curve
+Display the Raspberry Pi 5 thermal fan curve steps read from device tree.
+.TP
+.B gov \fR[\fBget|list\fR]
+Show the current CPU scaling governor and all available governors.
+.TP
+.B gov set \fI\,name\/\fR
+Set the CPU scaling governor (e.g.
+.BR ondemand ,
+.BR schedutil ,
+.BR powersave ,
+.BR performance ).
+Prints the copy-pasteable command to restore the default governor.
+.TP
+.B log \fR[\fB\-\-out\fR \fI\,path\/\fR] [\fB\-\-interval\fR \fI\,duration\/\fR] [\fB\-\-count\fR \fI\,N\/\fR]
+Stream telemetry snapshots to a CSV file headlessly without launching the TUI.
+Defaults to
+.B pivolt\-telemetry.csv
+at
+.B 1s
+intervals until interrupted (or until
+.I N
+samples are written when
+.B \-\-count
+is specified).
+.TP
+.B man \fR[\fB\-\-raw\fR]
+Display this manual page. Opens in
+.BR man (1)
+when stdout is a terminal, or prints raw roff source when piped or when
+.B \-\-raw
+is passed.
+.TP
+.B version
+Print the PiVOLT version and exit.
+.TP
+.B help \fR[\fI\,command\/\fR]
+Show root or subcommand help and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+Success (or healthy in
+.BR "health \-\-strict" ).
+.TP
+.B 1
+General error, invalid arguments, permission denied, or past-only warning in
+.BR "health \-\-strict" .
+.TP
+.B 2
+Active throttling, undervoltage, frequency cap, or soft temperature limit detected in
+.BR "health \-\-strict" .
+.SH PERMISSIONS
+Read-only telemetry commands run without root privileges if the user belongs to the
+.B video
+group (with appropriate udev access to
+.I /dev/vcio
+on Armbian/Ubuntu).
+Writing fan PWM values or CPU governors requires write access to
+.I /sys
+and typically requires
+.BR sudo .
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+When set to any non-empty value, disables ANSI color output in CLI mode.
+.SH EXAMPLES
+.TP
+Launch the interactive TUI in demo mode:
+.B pivolt \-\-demo
+.TP
+Check overall system status:
+.B pivolt status
+.TP
+Run a strict health check in a script or cron job:
+.B pivolt health \-\-strict
+.TP
+Set manual fan speed to 75% (and print restore command):
+.B sudo pivolt fan set 75
+.TP
+Restore automatic fan curve:
+.B sudo pivolt fan set auto
+.TP
+Switch CPU governor to performance:
+.B sudo pivolt gov set performance
+.TP
+Log 60 samples at 500ms intervals headlessly to CSV:
+.B pivolt log \-\-out run.csv \-\-interval 500ms \-\-count 60
+.TP
+Watch temperatures every second in the CLI:
+.B watch \-n 1 pivolt temp
+.SH AUTHORS
+picogeeks.com <https://github.com/picogeeks/pivolt>

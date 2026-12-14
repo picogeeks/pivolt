@@ -86,6 +86,7 @@ sudo mv pivolt /usr/local/bin/
 
 ## Usage & Flags
 
+### TUI Mode (Default)
 ```bash
 # Run on Raspberry Pi 5 (sudo required for manual PWM & CPU governor writes)
 sudo pivolt
@@ -101,6 +102,32 @@ pivolt --demo --interval 250ms
 pivolt --demo --json
 pivolt --demo --log telemetry.csv
 ```
+
+### Unified CLI Mode (No TUI Overhead)
+Run targeted telemetry checks or persistent hardware controls directly from the command line without starting the TUI:
+
+```bash
+# One-shot status, power, rails, temps, clocks, and strict health checks
+pivolt status
+pivolt power --rails
+pivolt temp
+pivolt clock
+pivolt health --strict            # Exits 0=healthy, 1=past warning, 2=active issue
+
+# Persistent fan & CPU governor control (prints copy-pasteable restore command)
+sudo pivolt fan set 75            # Also prints: Restore default: sudo pivolt fan set auto
+sudo pivolt fan set auto
+sudo pivolt gov set performance   # Also prints: Restore default: sudo pivolt gov set ondemand
+
+# Headless CSV logging & man page
+pivolt log --out telemetry.csv --interval 500ms --count 60
+man pivolt                        # Installed by install.sh, or run `pivolt man`
+
+# Continuous CLI monitoring with `watch` (ANSI colors auto-disable when piped)
+watch -n 1 pivolt temp            # Or `watch -n 1 sudo pivolt status`
+```
+
+All CLI commands support `--json`, `--no-color` (and `NO_COLOR`), `--demo`, and `--demo-warn` (placed either before or after the subcommand). Run `pivolt help` or `pivolt <command> --help` for full details.
 
 ### Running Without `sudo`
 
