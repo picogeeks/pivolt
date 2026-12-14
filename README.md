@@ -29,6 +29,9 @@ pivolt --demo      # Preview with simulated Pi 5 telemetry anywhere
 ### Compact View
 ![PiVOLT Compact View](assets/pivolt_compact.gif)
 
+### CLI Mode
+![PiVOLT CLI Mode](assets/pivolt_cli.gif)
+
 ## Features
 - ⚡ **Real-Time Power & Clocks:** Live board wattage, cumulative energy (`mWh`), rolling 60s Braille sparklines, and real-time ARM CPU & V3D GPU frequencies.
 - 📊 **Per-Rail PMIC Breakdown:** Individual power rail telemetry (`VDD_CORE`, `DDR_VDD2`, `3V3_SYS`, etc.) with a one-key toggle (`V`) between Watts/Share `%` and Volts/Amps.
