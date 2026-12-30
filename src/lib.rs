@@ -4,3 +4,7 @@ pub mod hardware;
 pub mod model;
 pub mod parsers;
 pub mod sim;
+pub mod stress;
+pub mod theme;
+pub mod tui;
+pub mod update;
