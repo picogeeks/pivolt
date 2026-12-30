@@ -155,6 +155,7 @@ name = "pivolt"
 version = "0.7.0"
 dependencies = [
  "chrono",
+ "libc",
  "serde",
  "thiserror",
 ]
