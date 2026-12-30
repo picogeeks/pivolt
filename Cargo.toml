@@ -1,0 +1,23 @@
+[package]
+name = "pivolt"
+version = "0.7.0"
+edition = "2024"
+description = "Universal power telemetry, thermal diagnostics, and PWM fan control TUI & CLI (with native zero-vcgencmd Raspberry Pi 5 support)"
+license = "MIT"
+repository = "https://github.com/picogeeks/pivolt"
+homepage = "https://picogeeks.com"
+readme = "README.md"
+keywords = ["raspberry-pi", "telemetry", "power", "tui", "monitoring"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "z"
+strip = true
+panic = "abort"

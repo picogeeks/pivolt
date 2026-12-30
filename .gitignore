@@ -55,5 +55,8 @@ Thumbs.db
 *~
 
 
+# Rust build output
+/target/
+
 # Go binary
 pivolt
