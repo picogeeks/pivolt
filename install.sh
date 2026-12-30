@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/picogeeks/pivolt/main/install.sh | sh
 #
 # Environment:
-#   PIVOLT_VERSION   latest (default) or a release tag such as v0.6.0
+#   PIVOLT_VERSION   latest (default) or a release tag such as v0.7.0
 #   INSTALL_DIR      installation directory (default: /usr/local/bin)
 #   NO_COLOR         disable ANSI colours when set
 
@@ -93,7 +93,7 @@ print_header() {
   printf '\n'
   print_logo
   printf '\n'
-  printf '  %s %s\n' "$(strong 'pivolt installer')" "$(dim "${SYM_DOT} Raspberry Pi 5 power telemetry & fan control")"
+  printf '  %s %s\n' "$(strong 'pivolt installer')" "$(dim "${SYM_DOT} Universal power telemetry & Pi 5 PWM fan control")"
   printf '\n'
 }
 
@@ -120,10 +120,10 @@ note_row() {
 
 print_quick_start() {
   printf '  %s\n\n' "$(heading 'Quick start')"
-  printf '    %s  %s\n' "$(white 'sudo pivolt    ')" "$(dim 'live Pi 5 telemetry + fan & governor control')"
-  printf '    %s  %s\n' "$(white 'pivolt --demo  ')" "$(dim 'preview with simulated Pi 5 telemetry')"
-  printf '    %s  %s\n' "$(white 'pivolt --json  ')" "$(dim 'print one-shot telemetry snapshot as JSON')"
-  printf '    %s  %s\n' "$(white 'pivolt --help  ')" "$(dim 'list every option')"
+  printf '    %s  %s\n' "$(white 'pivolt         ')" "$(dim 'launch adaptive TUI (use sudo on Pi 5 for fan/gov writes)')"
+  printf '    %s  %s\n' "$(white 'pivolt status  ')" "$(dim 'one-shot CLI power, thermal & health summary')"
+  printf '    %s  %s\n' "$(white 'pivolt --demo  ')" "$(dim 'preview simulated Raspberry Pi 5 telemetry anywhere')"
+  printf '    %s  %s\n' "$(white 'pivolt --help  ')" "$(dim 'list every command and flag')"
 }
 
 err() {
@@ -185,10 +185,20 @@ resolve_version() {
     return
   fi
 
+  # Prefer redirect resolution to avoid unauthenticated GitHub API rate limits.
+  if need_cmd curl; then
+    final_url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)
+    tag=$(printf '%s' "$final_url" | sed -n 's#.*/tag/\([^/?#]*\).*#\1#p')
+    if [ -n "$tag" ]; then
+      printf '%s' "$tag"
+      return
+    fi
+  fi
+
   api_url="https://api.github.com/repos/${REPO}/releases/latest"
   tag=$(fetch_stdout "$api_url" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   if [ -z "$tag" ]; then
-    err "Could not determine latest release version from ${api_url}. Set PIVOLT_VERSION=v0.6.0 or install from source."
+    err "Could not determine latest release version from ${api_url}. Set PIVOLT_VERSION=v0.7.0 or install from source."
   fi
   printf '%s' "$tag"
 }
@@ -222,6 +232,26 @@ verify_checksum() {
   ok_row 'Checksum' "verified (${size})"
 }
 
+atomic_install() {
+  src="$1"
+  dest_dir="$2"
+  dest_name="$3"
+  use_sudo="$4"
+  staged="${dest_dir}/.${dest_name}.tmp.$$"
+
+  if [ "$use_sudo" -eq 1 ]; then
+    sudo mkdir -p "$dest_dir"
+    sudo cp "$src" "$staged"
+    sudo chmod +x "$staged"
+    sudo mv -f "$staged" "${dest_dir}/${dest_name}"
+  else
+    mkdir -p "$dest_dir"
+    cp "$src" "$staged"
+    chmod +x "$staged"
+    mv -f "$staged" "${dest_dir}/${dest_name}"
+  fi
+}
+
 main() {
   need_cmd tar || err "tar is required"
 
@@ -247,6 +277,8 @@ main() {
 
   if download_file "${base_url}/checksums.txt" "${tmp_dir}/checksums.txt" 2>/dev/null; then
     verify_checksum "${tmp_dir}/${archive}" "${tmp_dir}/checksums.txt"
+  else
+    note_row 'Checksum' "checksums.txt unavailable; skipped"
   fi
 
   tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir"
@@ -254,12 +286,10 @@ main() {
   chmod +x "${tmp_dir}/${BINARY_NAME}"
 
   if [ -w "$INSTALL_DIR" ] || { [ ! -e "$INSTALL_DIR" ] && [ -w "$(dirname "$INSTALL_DIR")" ]; }; then
-    mkdir -p "$INSTALL_DIR"
-    cp "${tmp_dir}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
+    atomic_install "${tmp_dir}/${BINARY_NAME}" "$INSTALL_DIR" "$BINARY_NAME" 0
   elif need_cmd sudo; then
     note_row 'Permissions' "using sudo to install to ${INSTALL_DIR}"
-    sudo mkdir -p "$INSTALL_DIR"
-    sudo cp "${tmp_dir}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
+    atomic_install "${tmp_dir}/${BINARY_NAME}" "$INSTALL_DIR" "$BINARY_NAME" 1
   else
     err "Cannot write to ${INSTALL_DIR} and sudo is unavailable. Re-run with INSTALL_DIR=\"\$HOME/.local/bin\"."
   fi

@@ -1,32 +1,48 @@
-# AGENTS.md — PiVOLT (`pivolt`)
+# AGENTS.md - PiVOLT (`pivolt`)
 
 ## Project Overview
-`pivolt` is a standalone, single-binary Terminal User Interface (TUI) written in Go for real-time **Raspberry Pi 5** power telemetry and PWM active-cooler fan control.
+`pivolt` (`v0.7.0`) is a standalone Rust Terminal User Interface (TUI) and unified Command Line Interface (CLI) for real-time power telemetry, thermal diagnostics, CPU governor tuning, and PWM fan control across **Raspberry Pi 5**, **generic Linux**, and **macOS**.
 
-- **Brand / Attribution:** `PiVOLT v0.1.0` • `picogeeks.com`
-- **Core Stack:** Go (standard library) + Charmbracelet `bubbletea` & `lipgloss`
-- **Entrypoint:** `pivolt.go` (single-file architecture by design for zero-friction cross-compilation and deployment)
-- **Target Hardware:** Raspberry Pi 5 (`bcm2712` / `raspberrypi,500`) running Raspberry Pi OS, Armbian, or DietPi, with automatic fallback/CLI override (`--demo`) for macOS/Linux development workstations.
+- **Brand / Attribution:** `PiVOLT` • `picogeeks.com`
+- **Core Stack:** Rust (Edition 2024), `ratatui`, `crossterm`, `clap`, `serde`, `csv`, `owo-colors`, `ureq` (`rustls`), `libc`
+- **Pi 5 Architecture:** Zero `vcgencmd` subprocesses. Communicates directly with the VideoCore firmware mailbox via `/dev/vcio` `ioctl` (`IOCTL_MBOX_PROPERTY`) and standard Linux `sysfs`/`hwmon`.
+- **Cross-Platform Design:** Every backend implements `TelemetryBackend` and exposes `Capabilities`. Both the TUI and CLI hide panels, rows, and keybindings unavailable on the current host.
 
----
+## Module Layout
+- `src/main.rs` - CLI dispatch & TUI entrypoint
+- `src/model.rs` - `Snapshot`, `Capabilities`, `PowerRail`, `HealthStatus`, `TelemetryBackend` trait
+- `src/parsers.rs` - Pure hardware/telemetry parsers & formatters
+- `src/hardware/vcio.rs` - Direct `/dev/vcio` mailbox `ioctl` buffer encoder/decoder
+- `src/hardware/sysfs.rs` - Shared Linux sysfs helpers (PWM fan, thermal curve, cpufreq, NVMe, PCIe, write-permission checks)
+- `src/hardware/pi5.rs` - Native Raspberry Pi 5 / Pi 500 / CM5 backend
+- `src/hardware/linux.rs` - Generic Linux backend (RAPL powercap, hwmon, ACPI battery/AC, cpufreq, fans)
+- `src/hardware/macos.rs` - Native macOS backend (`sysctl` + `AppleSmartBattery` `PowerTelemetryData` + thermal pressure)
+- `src/sim.rs` - Stress-aware `--demo` / `--demo-warn` simulated Pi 5 backend
+- `src/export.rs` - JSON serializer & CSV logger
+- `src/cli.rs` - `clap` CLI subcommands with pre-padded ANSI color output
+- `src/tui/` - Adaptive capability-aware `ratatui` TUI, Braille sparkline, modals, and `TestBackend` tests
+- `src/theme.rs` - 6 built-in themes
+- `src/stress.rs` - Multi-core CPU stress runner
+- `src/update.rs` - 24h-cached non-blocking GitHub release check + safe clipboard/browser helpers
 
 ## Build, Run & Verification Commands
 
 ```bash
-# Initialize / tidy dependencies (if needed)
-go mod init pivolt
-go get [github.com/charmbracelet/bubbletea](https://github.com/charmbracelet/bubbletea) [github.com/charmbracelet/lipgloss](https://github.com/charmbracelet/lipgloss)
-go mod tidy
+# Run unit, CLI, and TUI TestBackend tests
+cargo test
 
-# Run locally on non-Pi hardware (macOS/Linux dev) using simulated Pi 5 telemetry
-go run pivolt.go --demo
+# Lint and formatting checks
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 
-# Run with custom polling interval
-go run pivolt.go --demo --interval 250ms
+# Run native live telemetry on current host (Pi 5, Linux, or macOS)
+cargo run -- status
+cargo run
 
-# Build standalone ARM64 binary for Raspberry Pi 5
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o pivolt pivolt.go
+# Run simulated Pi 5 telemetry anywhere
+cargo run -- --demo
+cargo run -- --demo --interval 250ms
 
-# Run on Raspberry Pi 5 (sudo required only if writing to /sys/class/hwmon/hwmon*/pwm1)
-sudo ./pivolt
-
+# Build optimized release binary
+cargo build --release
+```

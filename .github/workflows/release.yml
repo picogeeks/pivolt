@@ -7,41 +7,138 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Release tag (e.g. v0.7.0)"
         required: true
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: go.mod
+          components: rustfmt, clippy
 
-      - name: Run tests
-        run: go test -v -race ./...
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
 
-      - name: Build release archives
+      - name: Verify Cargo.toml version matches release tag
         run: |
-          mkdir -p dist
-          for target in linux/arm64 linux/amd64 darwin/arm64 darwin/amd64; do
-            os=${target%/*}
-            arch=${target#*/}
-            stage="dist/stage_${os}_${arch}"
-            mkdir -p "$stage"
-            GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -ldflags="-s -w" -o "$stage/pivolt" pivolt.go
-            cp README.md LICENSE "$stage/"
-            tar -czf "dist/pivolt_${os}_${arch}.tar.gz" -C "$stage" pivolt README.md LICENSE
-            rm -rf "$stage"
-          done
-          (cd dist && sha256sum pivolt_*.tar.gz > checksums.txt)
+          tag="${{ inputs.tag || github.ref_name }}"
+          pkg_ver="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$tag" != "$pkg_ver" ]; then
+            echo "Release tag ($tag) does not match Cargo.toml version ($pkg_ver)" >&2
+            exit 1
+          fi
+
+      - name: Lint & test
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+  build-linux:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-musl
+            archive: pivolt_linux_arm64.tar.gz
+          - target: x86_64-unknown-linux-musl
+            archive: pivolt_linux_amd64.tar.gz
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Zig & cargo-zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static Linux binary
+        run: cargo zigbuild --release --target ${{ matrix.target }}
+
+      - name: Package archive
+        run: |
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/pivolt" stage/pivolt
+          cp README.md LICENSE stage/
+          tar -czf "dist/${{ matrix.archive }}" -C stage pivolt README.md LICENSE
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: dist/${{ matrix.archive }}
+
+  build-macos:
+    needs: test
+    runs-on: macos-14
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            archive: pivolt_darwin_arm64.tar.gz
+          - target: x86_64-apple-darwin
+            archive: pivolt_darwin_amd64.tar.gz
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package archive
+        run: |
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/pivolt" stage/pivolt
+          cp README.md LICENSE stage/
+          tar -czf "dist/${{ matrix.archive }}" -C stage pivolt README.md LICENSE
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: dist/${{ matrix.archive }}
+
+  publish:
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: (cd dist && sha256sum pivolt_*.tar.gz > checksums.txt)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
