@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 
 use crate::hardware::sysfs::{
-    CpuFreqPaths, DiscoveredFanAndNvme, detect_fan_state, discover_cpufreq_all,
-    discover_fan_and_nvme, read_cpu_freq_hz, read_fan_pwm_pct, read_fan_rpm, read_pcie_gen_from,
-    read_pi5_thermal_curve_from, write_fan_pwm, write_governor_all,
+    CpuFreqPaths, DiscoveredFanAndNvme, desired_curve_state, detect_fan_state,
+    discover_cpufreq_all, discover_fan_and_nvme, read_cpu_freq_hz, read_fan_pwm_pct, read_fan_rpm,
+    read_pcie_gen_from, read_pi5_thermal_curve_from, write_fan_pwm, write_governor_all,
 };
 use crate::hardware::vcio::{MBOX_CLOCK_ARM, MBOX_CLOCK_V3D, VcioClient, parse_throttled_response};
 use crate::model::{
@@ -258,7 +258,15 @@ impl TelemetryBackend for Pi5Backend {
             return Err(BackendError::Unsupported("no PWM fan detected".to_string()));
         };
         let clamped = pwm_pct.min(100);
-        write_fan_pwm(pwm_path, self.hw.cooling_dev_path.as_deref(), mode, clamped)?;
+        let auto_state = desired_curve_state(self.read_cpu_temp(), &self.curve_steps);
+        write_fan_pwm(
+            pwm_path,
+            self.hw.cooling_dev_path.as_deref(),
+            Some(Path::new("/sys/class/thermal/thermal_zone0")),
+            mode,
+            clamped,
+            auto_state,
+        )?;
         self.hw.fan_pwm_writable = true;
         self.fan_mode = mode;
         self.manual_pwm_pct = clamped;

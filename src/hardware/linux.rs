@@ -580,7 +580,15 @@ impl TelemetryBackend for LinuxBackend {
             return Err(BackendError::Unsupported("no PWM fan detected".to_string()));
         };
         let clamped = pwm_pct.min(100);
-        write_fan_pwm(pwm_path, self.hw.cooling_dev_path.as_deref(), mode, clamped)?;
+        let tz = self.thermal_zone0_temp.as_deref().and_then(|p| p.parent());
+        write_fan_pwm(
+            pwm_path,
+            self.hw.cooling_dev_path.as_deref(),
+            tz,
+            mode,
+            clamped,
+            0,
+        )?;
         self.hw.fan_pwm_writable = true;
         self.fan_mode = mode;
         self.manual_pwm_pct = clamped;
