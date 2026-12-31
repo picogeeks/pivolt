@@ -211,6 +211,14 @@ impl TelemetryBackend for Pi5Backend {
         }
 
         let nvme_temp_c = self.read_nvme_temp();
+        if let Some(pwm_path) = self.hw.fan_pwm_path.as_deref() {
+            if let Some((FanMode::Manual, pct)) = detect_fan_state(pwm_path) {
+                self.fan_mode = FanMode::Manual;
+                self.manual_pwm_pct = pct;
+            } else {
+                self.fan_mode = FanMode::Auto;
+            }
+        }
         let fan_rpm = self.hw.fan_rpm_path.as_deref().and_then(read_fan_rpm);
         let fan_pwm_pct = if self.fan_mode == FanMode::Manual {
             Some(self.manual_pwm_pct)

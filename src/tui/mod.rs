@@ -509,6 +509,11 @@ impl App {
                                 snap.fan_pwm_pct = Some(cur_pwm);
                             }
                         }
+                        // Immediately refresh telemetry when returning to AUTO so the restored
+                        // curve PWM% and RPM show right away instead of lagging by one tick.
+                        if next_mode == FanMode::Auto && !self.paused {
+                            self.poll_snapshot();
+                        }
                         self.set_toast(format!("Fan: {}", next_mode.as_str()), ToastKind::Success);
                     }
                     Err(e) => {

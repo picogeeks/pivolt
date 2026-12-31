@@ -36,8 +36,9 @@ pub fn detect_fan_state(pwm_path: &Path) -> Option<(FanMode, u8)> {
 }
 
 /// Writes `AUTO` (`pwm1_enable = 2`) or `MANUAL` (`pwm1_enable = 1`, `pwm1 = 0..255`) to sysfs.
-/// On Pi 5 `pwmfan`, toggles `cooling_device*/cur_state` through `0` so the kernel
-/// immediately re-applies the active thermal-zone PWM duty instead of ignoring a no-op write.
+/// On Pi 5 `pwmfan`, always bounces `cooling_device*/cur_state` through a different state
+/// (`1` when currently `0`, `0` otherwise) so `pwm_fan_set_cur_state` cannot skip it as a
+/// no-op and immediately re-applies the active thermal-zone PWM duty.
 pub fn write_fan_pwm(
     pwm_path: &Path,
     cooling_dev_path: Option<&Path>,
@@ -53,14 +54,28 @@ pub fn write_fan_pwm(
         FanMode::Auto => {
             fs::write(&enable_path, "2\n")
                 .map_err(|e| BackendError::from_io(enable_path.display().to_string(), e))?;
+            let mut cur_state_is_zero = false;
             if let Some(cdev) = cooling_dev_path {
                 let cur_state_path = cdev.join("cur_state");
                 if let Ok(cur) = fs::read_to_string(&cur_state_path) {
-                    if cur.trim() != "0" {
-                        let _ = fs::write(&cur_state_path, "0\n");
-                    }
-                    let _ = fs::write(&cur_state_path, cur);
+                    let trimmed = cur.trim();
+                    cur_state_is_zero = trimmed == "0";
+                    // Always write a different state first so pwm-fan.c does not ignore a no-op write.
+                    let bounce = if cur_state_is_zero { "1\n" } else { "0\n" };
+                    let _ = fs::write(&cur_state_path, bounce);
+                    let _ = fs::write(&cur_state_path, format!("{trimmed}\n"));
                 }
+            }
+            // Safety net: if the fan should be off (cur_state == 0 or no cooling device) yet pwm1
+            // is still non-zero (e.g. stuck at 255 after manual 100%), zero pwm1 and re-enable AUTO.
+            if (cur_state_is_zero || cooling_dev_path.is_none())
+                && read_fan_pwm_pct(pwm_path).unwrap_or(0) > 0
+            {
+                if fs::write(pwm_path, "0\n").is_err() {
+                    let _ = fs::write(&enable_path, "1\n");
+                    let _ = fs::write(pwm_path, "0\n");
+                }
+                let _ = fs::write(&enable_path, "2\n");
             }
             Ok(())
         }
@@ -281,6 +296,18 @@ mod tests {
         write_fan_pwm(&pwm, Some(&cdev), FanMode::Manual, 60).unwrap();
         assert_eq!(fs::read_to_string(&enable).unwrap().trim(), "1");
         assert_eq!(read_fan_pwm_pct(&pwm), Some(60));
+
+        // Regression test (#7): MANUAL 100% -> AUTO when cur_state == 0 must drop pwm1 to 0.
+        fs::write(cdev.join("cur_state"), "0\n").unwrap();
+        write_fan_pwm(&pwm, Some(&cdev), FanMode::Manual, 100).unwrap();
+        assert_eq!(read_fan_pwm_pct(&pwm), Some(100));
+        write_fan_pwm(&pwm, Some(&cdev), FanMode::Auto, 0).unwrap();
+        assert_eq!(fs::read_to_string(&enable).unwrap().trim(), "2");
+        assert_eq!(
+            fs::read_to_string(cdev.join("cur_state")).unwrap().trim(),
+            "0"
+        );
+        assert_eq!(read_fan_pwm_pct(&pwm), Some(0));
 
         let _ = fs::remove_dir_all(&dir);
     }
