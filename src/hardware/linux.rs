@@ -11,8 +11,9 @@ use std::time::Instant;
 use chrono::Utc;
 
 use crate::hardware::sysfs::{
-    CpuFreqPaths, DiscoveredFanAndNvme, detect_fan_state, discover_cpufreq, discover_fan_and_nvme,
-    read_cpu_freq_hz, read_fan_pwm_pct, read_fan_rpm, read_pcie_gen_from, write_fan_pwm,
+    CpuFreqPaths, DiscoveredFanAndNvme, detect_fan_state, discover_cpufreq_all,
+    discover_fan_and_nvme, read_cpu_freq_hz, read_fan_pwm_pct, read_fan_rpm, read_pcie_gen_from,
+    write_fan_pwm, write_governor_all,
 };
 use crate::model::{
     BackendError, BatteryInfo, Capabilities, FanMode, PlatformKind, PowerRail, Snapshot,
@@ -343,7 +344,7 @@ impl LinuxBackend {
         let thermal_zone0_temp = thermal_zone0.exists().then_some(thermal_zone0);
         let battery = discover_battery(Path::new("/sys/class/power_supply"));
         let pcie_gen = read_pcie_gen_from(Path::new("/sys/bus/pci/devices"));
-        let cpufreq = discover_cpufreq(Path::new("/sys/devices/system/cpu/cpufreq/policy0"));
+        let cpufreq = discover_cpufreq_all(Path::new("/sys/devices/system/cpu/cpufreq"));
         let hw = discover_fan_and_nvme(
             Path::new("/sys/class/hwmon"),
             Path::new("/sys/class/thermal"),
@@ -580,6 +581,7 @@ impl TelemetryBackend for LinuxBackend {
         };
         let clamped = pwm_pct.min(100);
         write_fan_pwm(pwm_path, self.hw.cooling_dev_path.as_deref(), mode, clamped)?;
+        self.hw.fan_pwm_writable = true;
         self.fan_mode = mode;
         self.manual_pwm_pct = clamped;
         if mode == FanMode::Manual {
@@ -622,25 +624,25 @@ impl TelemetryBackend for LinuxBackend {
     }
 
     fn set_governor(&mut self, name: &str) -> Result<(), BackendError> {
-        let Some(gov_path) = self.cpufreq.governor_path.as_deref() else {
+        if self.cpufreq.governor_path.is_none() {
             return Err(BackendError::Unsupported(
                 "CPU governor control unavailable".to_string(),
             ));
-        };
+        }
         if !self.has_governor(name) {
             return Err(BackendError::InvalidInput(format!(
                 "unknown governor '{name}'"
             )));
         }
-        fs::write(gov_path, format!("{name}\n"))
-            .map_err(|e| BackendError::from_io(gov_path.display().to_string(), e))?;
+        write_governor_all(&self.cpufreq, name)?;
+        self.cpufreq.governor_writable = true;
         self.current_gov = Some(name.to_string());
         self.gov_touched = self.current_gov != self.cpufreq.initial_governor;
         Ok(())
     }
 
     fn governor_modified(&self) -> (bool, Option<String>, Option<String>) {
-        if !self.cpufreq.governor_writable {
+        if !self.cpufreq.governor_writable && !self.gov_touched {
             return (
                 false,
                 self.cpufreq.initial_governor.clone(),

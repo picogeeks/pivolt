@@ -95,7 +95,9 @@ impl App {
         no_update_check: bool,
     ) -> Self {
         let is_demo = backend.capabilities().platform == crate::model::PlatformKind::Demo;
-        Self {
+        let caps = backend.capabilities();
+        let (startup_fan_mode, startup_fan_pwm) = backend.fan_state();
+        let mut app = Self {
             backend,
             stress: StressRunner::new(is_demo),
             logger,
@@ -126,7 +128,13 @@ impl App {
             keep_manual_on_exit: false,
             gov_exit_mode: GovExitMode::Restore,
             should_quit: false,
+        };
+        if startup_fan_mode == FanMode::Manual && !caps.fan_pwm_write {
+            app.set_fan_err(format!(
+                "Fan locked MANUAL ({startup_fan_pwm}%) — run sudo pivolt to restore"
+            ));
         }
+        app
     }
 
     pub fn theme(&self) -> &'static Theme {
@@ -279,7 +287,8 @@ impl App {
         }
         let caps = self.backend.capabilities();
         let (fan_mode, _) = self.backend.fan_state();
-        let fan_manual = caps.fan_pwm_write && fan_mode == FanMode::Manual;
+        let fan_manual =
+            (caps.fan_pwm_write || self.backend.fan_touched()) && fan_mode == FanMode::Manual;
         let (gov_mod, _, _) = self.backend.governor_modified();
         fan_manual || gov_mod
     }
@@ -573,13 +582,18 @@ impl App {
         self.backend.set_stress_active(false);
 
         let caps = self.backend.capabilities();
-        let (fan_mode, _) = self.backend.fan_state();
-        if caps.fan_pwm_write
+        let (fan_mode, manual_pwm) = self.backend.fan_state();
+        let can_write_fan = caps.fan_pwm_write || self.backend.fan_touched();
+        if can_write_fan
             && (self.backend.fan_touched() || fan_mode == FanMode::Manual)
             && !self.keep_manual_on_exit
             && let Err(e) = self.backend.set_fan(FanMode::Auto, 0)
         {
             warnings.push(format!("Warning: failed to restore AUTO fan mode: {e}"));
+        } else if !can_write_fan && fan_mode == FanMode::Manual {
+            warnings.push(format!(
+                "Note: fan is still locked in MANUAL ({manual_pwm}%). Run 'sudo pivolt fan set auto' to restore automatic control."
+            ));
         }
 
         match self.gov_exit_mode {
@@ -603,6 +617,16 @@ impl App {
                     {
                         warnings.push(format!("Warning: failed to reset {def} governor: {e}"));
                     }
+                } else if !caps.cpu_governor_write
+                    && let (Some(cur), Some(def)) = (
+                        self.backend.current_governor(),
+                        self.backend.default_governor(),
+                    )
+                    && cur != def
+                {
+                    warnings.push(format!(
+                        "Note: CPU governor is '{cur}' (default '{def}'). Run 'sudo pivolt gov set {def}' to restore."
+                    ));
                 }
             }
         }
@@ -967,5 +991,98 @@ mod tests {
                 "80x24 missing {needle:?}:\n{stacked}"
             );
         }
+    }
+
+    #[test]
+    fn exit_safety_handles_manual_fan_gov_and_readonly_reminders() {
+        // 1. Writable MANUAL fan + modified governor triggers QuitConfirm and restores on 'a'.
+        let mut app = demo_app();
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')), 120, 40);
+        app.handle_key(KeyEvent::from(KeyCode::Char('+')), 120, 40);
+        app.handle_key(KeyEvent::from(KeyCode::Char('g')), 120, 40);
+        assert!(app.needs_quit_confirm());
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')), 120, 40);
+        assert_eq!(app.modal, ActiveModal::QuitConfirm);
+        app.handle_key(KeyEvent::from(KeyCode::Char('a')), 120, 40);
+        assert!(app.should_quit);
+        let warns = app.restore_hardware_on_exit();
+        assert!(warns.is_empty());
+        assert_eq!(app.backend.fan_state().0, FanMode::Auto);
+        assert_eq!(app.backend.current_governor().as_deref(), Some("schedutil"));
+
+        // 2. Read-only MANUAL fan shows startup warning and prints restore reminder on exit.
+        struct ReadOnlyManualFanBackend;
+        impl TelemetryBackend for ReadOnlyManualFanBackend {
+            fn capabilities(&self) -> Capabilities {
+                Capabilities {
+                    platform: PlatformKind::RaspberryPi5,
+                    fan_pwm_read: true,
+                    fan_pwm_write: false,
+                    cpu_governor: true,
+                    cpu_governor_write: false,
+                    ..Default::default()
+                }
+            }
+            fn read(&mut self) -> Result<Snapshot, crate::model::BackendError> {
+                Ok(Snapshot {
+                    timestamp: Utc::now(),
+                    board_model: "Raspberry Pi 5".to_string(),
+                    is_demo: false,
+                    capabilities: self.capabilities(),
+                    total_watts: Some(5.0),
+                    rails: Vec::new(),
+                    ext5v_volts: None,
+                    max_current_ma: None,
+                    cpu_freq_hz: None,
+                    gpu_freq_hz: None,
+                    cpu_governor: Some("performance".to_string()),
+                    cpu_temp_c: Some(45.0),
+                    pmic_temp_c: None,
+                    nvme_temp_c: None,
+                    extra_temps: Vec::new(),
+                    pcie_gen: None,
+                    throttled_raw: Some(0),
+                    thermal_pressure: None,
+                    fan_rpm: Some(4000),
+                    fan_pwm_pct: Some(100),
+                    fan_mode: FanMode::Manual,
+                    curve_steps: Vec::new(),
+                    battery: None,
+                })
+            }
+            fn fan_state(&self) -> (FanMode, u8) {
+                (FanMode::Manual, 100)
+            }
+            fn current_governor(&self) -> Option<String> {
+                Some("performance".to_string())
+            }
+            fn default_governor(&self) -> Option<String> {
+                Some("ondemand".to_string())
+            }
+        }
+
+        let mut ro_app = App::new(
+            Box::new(ReadOnlyManualFanBackend),
+            Duration::from_secs(1),
+            None,
+            true,
+        );
+        assert!(
+            ro_app
+                .active_fan_err()
+                .is_some_and(|s| s.contains("MANUAL (100%)"))
+        );
+        ro_app.poll_snapshot();
+        let ro_warns = ro_app.restore_hardware_on_exit();
+        assert!(
+            ro_warns
+                .iter()
+                .any(|w| w.contains("sudo pivolt fan set auto"))
+        );
+        assert!(
+            ro_warns
+                .iter()
+                .any(|w| w.contains("sudo pivolt gov set ondemand"))
+        );
     }
 }

@@ -158,6 +158,7 @@ pub fn read_pcie_gen_from(pci_devices_dir: &Path) -> Option<String> {
 pub struct CpuFreqPaths {
     pub cur_freq_path: Option<PathBuf>,
     pub governor_path: Option<PathBuf>,
+    pub all_governor_paths: Vec<PathBuf>,
     pub available_governors: Vec<String>,
     pub initial_governor: Option<String>,
     pub governor_writable: bool,
@@ -182,9 +183,51 @@ pub fn discover_cpufreq(policy_dir: &Path) -> CpuFreqPaths {
             }
         }
         out.governor_writable = is_path_writable(&gov_path);
+        out.all_governor_paths.push(gov_path.clone());
         out.governor_path = Some(gov_path);
     }
     out
+}
+
+/// Discovers `cpufreq` starting from `policy0` and collects all `policy*/scaling_governor`
+/// files under `cpufreq_root` so multi-policy Linux CPUs switch and restore every core together.
+pub fn discover_cpufreq_all(cpufreq_root: &Path) -> CpuFreqPaths {
+    let mut out = discover_cpufreq(&cpufreq_root.join("policy0"));
+    if let Ok(entries) = fs::read_dir(cpufreq_root) {
+        let mut extra = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("policy") {
+                continue;
+            }
+            let p = entry.path().join("scaling_governor");
+            if p.exists() && !out.all_governor_paths.contains(&p) {
+                extra.push(p);
+            }
+        }
+        extra.sort();
+        out.all_governor_paths.extend(extra);
+    }
+    out
+}
+
+/// Writes `governor` to every discovered `policy*/scaling_governor` file.
+pub fn write_governor_all(cpufreq: &CpuFreqPaths, governor: &str) -> Result<(), BackendError> {
+    if cpufreq.all_governor_paths.is_empty() {
+        let Some(gov_path) = cpufreq.governor_path.as_deref() else {
+            return Err(BackendError::Unsupported(
+                "CPU governor control unavailable".to_string(),
+            ));
+        };
+        return fs::write(gov_path, format!("{governor}\n"))
+            .map_err(|e| BackendError::from_io(gov_path.display().to_string(), e));
+    }
+    let payload = format!("{governor}\n");
+    for path in &cpufreq.all_governor_paths {
+        fs::write(path, &payload)
+            .map_err(|e| BackendError::from_io(path.display().to_string(), e))?;
+    }
+    Ok(())
 }
 
 pub fn read_cpu_freq_hz(path: &Path) -> Option<u64> {
@@ -357,6 +400,36 @@ mod tests {
             read_cpu_freq_hz(cf.cur_freq_path.as_deref().unwrap()),
             Some(2_400_000_000)
         );
+
+        // Multi-policy cpufreq discovery & write updates every policy*/scaling_governor.
+        let root = unique_temp_dir("cpufreq-multi");
+        let p0 = root.join("policy0");
+        let p1 = root.join("policy1");
+        fs::create_dir_all(&p0).unwrap();
+        fs::create_dir_all(&p1).unwrap();
+        fs::write(p0.join("scaling_governor"), "schedutil\n").unwrap();
+        fs::write(p1.join("scaling_governor"), "schedutil\n").unwrap();
+        fs::write(
+            p0.join("scaling_available_governors"),
+            "schedutil performance\n",
+        )
+        .unwrap();
+        let multi = discover_cpufreq_all(&root);
+        assert_eq!(multi.all_governor_paths.len(), 2);
+        write_governor_all(&multi, "performance").unwrap();
+        assert_eq!(
+            fs::read_to_string(p0.join("scaling_governor"))
+                .unwrap()
+                .trim(),
+            "performance"
+        );
+        assert_eq!(
+            fs::read_to_string(p1.join("scaling_governor"))
+                .unwrap()
+                .trim(),
+            "performance"
+        );
+        let _ = fs::remove_dir_all(&root);
 
         let pci_dir = unique_temp_dir("pci");
         let dev = pci_dir.join("0000:01:00.0");

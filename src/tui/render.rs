@@ -2184,7 +2184,8 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, app: &App, snap: &Snapshot, th
 
 fn draw_quit_confirm_modal(frame: &mut Frame, area: Rect, app: &App, snap: &Snapshot, th: &Theme) {
     let (fan_mode, manual_pwm) = app.backend.fan_state();
-    let fan_manual = snap.capabilities.fan_pwm_write && fan_mode == FanMode::Manual;
+    let fan_manual = (snap.capabilities.fan_pwm_write || app.backend.fan_touched())
+        && fan_mode == FanMode::Manual;
     let (gov_mod, init_gov, cur_gov) = app.backend.governor_modified();
     let def_gov = app.backend.default_governor();
     let cur_g = cur_gov.as_deref().unwrap_or("current");
