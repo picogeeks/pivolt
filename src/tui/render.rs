@@ -1974,10 +1974,14 @@ fn draw_footer(
     }
     items.push(("R", "Reset".to_string(), th.cyan));
     items.push(("P", "Pause".to_string(), th.yellow));
-    if app.has_visible_update() {
+    // Show [U] Update in the footer on wider terminals; on compact screens (<100) it lives in the header badge and under [?] Help.
+    if app.has_visible_update() && area.width >= 100 {
         items.push(("U", "Update".to_string(), th.green));
     }
-    items.push(("?", "Help".to_string(), th.muted));
+
+    let help_key = "?";
+    let help_desc = "Help";
+    let help_need = help_key.len() + 2 + 1 + help_desc.len();
 
     let max_w = area.width as usize;
     let mut used = left_pad;
@@ -2008,6 +2012,7 @@ fn draw_footer(
                 .iter()
                 .map(|(k, d, _)| k.len() + 2 + 1 + label_for(k, d, level).len() + 2)
                 .sum::<usize>()
+            + help_need
     };
     let level = if width_at(0) <= max_w {
         0
@@ -2017,10 +2022,12 @@ fn draw_footer(
         2
     };
 
+    // Always reserve room at the end so `[?] Help` is guaranteed visible even at 80x24.
+    let budget_before_help = max_w.saturating_sub(help_need);
     for (key, desc, color) in items {
         let shown = label_for(key, &desc, level);
         let need = key.len() + 2 + 1 + shown.len() + 2;
-        if used + need > max_w {
+        if used + need > budget_before_help {
             continue;
         }
         spans.push(Span::styled(
@@ -2032,6 +2039,17 @@ fn draw_footer(
             Style::default().fg(th.text),
         ));
         used += need;
+    }
+
+    if used + help_need <= max_w {
+        spans.push(Span::styled(
+            format!("[{help_key}]"),
+            Style::default().fg(th.muted).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {help_desc}"),
+            Style::default().fg(th.text),
+        ));
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);

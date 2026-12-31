@@ -3,6 +3,7 @@ pub mod export;
 pub mod hardware;
 pub mod model;
 pub mod parsers;
+pub mod signals;
 pub mod sim;
 pub mod stress;
 pub mod theme;

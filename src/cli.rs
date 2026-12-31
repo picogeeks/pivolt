@@ -1,10 +1,8 @@
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use owo_colors::OwoColorize;
@@ -16,6 +14,7 @@ use crate::model::{
     APP_VERSION, BackendError, FanMode, HealthSeverity, PowerRail, Snapshot, TelemetryBackend,
 };
 use crate::parsers::{format_freq_hz, format_usb_pd_label};
+use crate::signals;
 
 const EMBEDDED_MAN_PAGE: &str = include_str!("../pivolt.1");
 
@@ -31,9 +30,13 @@ pub enum SortOrder {
     name = "pivolt",
     version = APP_VERSION,
     about = "Universal power telemetry, thermal diagnostics, and PWM fan control (with native zero-vcgencmd Raspberry Pi 5 support)",
-    disable_version_flag = false
+    disable_version_flag = true
 )]
 pub struct Cli {
+    /// Print version and exit
+    #[arg(short = 'v', short_alias = 'V', long = "version", action = clap::ArgAction::Version)]
+    pub version: Option<bool>,
+
     /// Telemetry refresh interval for TUI mode (e.g. 1s, 250ms; min 100ms)
     #[arg(long, default_value = "1s", value_parser = parse_duration)]
     pub interval: Duration,
@@ -1442,8 +1445,7 @@ fn run_log<W: Write, E: Write>(
         }
     };
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let _ = install_signal_flag(Arc::clone(&stop));
+    signals::install_termination_handlers();
 
     if args.count > 0 {
         let _ = writeln!(
@@ -1464,6 +1466,10 @@ fn run_log<W: Write, E: Write>(
 
     let mut written = 0u64;
     loop {
+        if signals::is_terminated() {
+            let _ = writeln!(stdout, "Stopped after {written} samples.");
+            return 0;
+        }
         let Some(snap) = read_snap(backend, stderr) else {
             return 1;
         };
@@ -1476,21 +1482,16 @@ fn run_log<W: Write, E: Write>(
             let _ = writeln!(stdout, "Done ({written} samples).");
             return 0;
         }
-        if stop.load(Ordering::Relaxed) {
-            let _ = writeln!(stdout, "Stopped after {written} samples.");
-            return 0;
-        }
-        thread::sleep(refresh);
-        if stop.load(Ordering::Relaxed) {
-            let _ = writeln!(stdout, "Stopped after {written} samples.");
-            return 0;
+        let deadline = Instant::now() + refresh;
+        while Instant::now() < deadline {
+            if signals::is_terminated() {
+                let _ = writeln!(stdout, "Stopped after {written} samples.");
+                return 0;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(rem.min(Duration::from_millis(50)));
         }
     }
-}
-
-fn install_signal_flag(_flag: Arc<AtomicBool>) -> io::Result<()> {
-    // Simple portable hook; Ctrl+C terminates cleanly once CsvLogger flushes per row.
-    Ok(())
 }
 
 fn run_man<W: Write>(args: &ManArgs, stdout: &mut W, stdout_is_tty: bool) -> i32 {

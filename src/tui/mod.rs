@@ -16,6 +16,7 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::export::CsvLogger;
 use crate::model::{FanMode, PIVOLT_INSTALL_CMD, Snapshot, TelemetryBackend};
+use crate::signals;
 use crate::stress::StressRunner;
 use crate::theme::{THEMES, Theme};
 use crate::update::{UpdateInfo, copy_to_clipboard, open_in_browser, spawn_update_check};
@@ -628,6 +629,7 @@ pub fn run_tui(
     logger: Option<CsvLogger>,
     no_update_check: bool,
 ) -> io::Result<()> {
+    signals::install_termination_handlers();
     let mut app = App::new(backend, interval, logger, no_update_check);
     app.poll_snapshot();
 
@@ -639,6 +641,12 @@ pub fn run_tui(
 
         let mut last_tick = Instant::now();
         while !app.should_quit {
+            if signals::is_terminated() {
+                app.keep_manual_on_exit = false;
+                app.gov_exit_mode = GovExitMode::Restore;
+                app.should_quit = true;
+                break;
+            }
             app.poll_update_channel();
 
             if let Some(osc52) = app.pending_osc52.take() {
@@ -947,6 +955,7 @@ mod tests {
             "LIVE DRAW:",
             "PMIC POWER RAILS",
             "[Q] Quit",
+            "[?] Help",
         ] {
             assert!(
                 stacked.contains(needle),
