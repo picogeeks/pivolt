@@ -476,15 +476,18 @@ fn build_vitals_column(snap: &Snapshot, col_w: usize, th: &Theme) -> Vec<Line<'s
         )];
         let compact_freq = |hz: u64| -> String {
             let s = format_freq_hz(hz).replace(' ', "");
-            if val_w < 24 {
+            if val_w < 26 {
                 s.trim_end_matches("Hz").to_string()
             } else {
                 s
             }
         };
+        let show_prefixes = val_w >= 22;
         let mut any = false;
         if let Some(hz) = snap.cpu_freq_hz {
-            spans.push(Span::styled("CPU ", Style::default().fg(th.muted)));
+            if show_prefixes {
+                spans.push(Span::styled("CPU ", Style::default().fg(th.muted)));
+            }
             spans.push(Span::styled(
                 compact_freq(hz),
                 Style::default().fg(th.text).add_modifier(Modifier::BOLD),
@@ -503,7 +506,9 @@ fn build_vitals_column(snap: &Snapshot, col_w: usize, th: &Theme) -> Vec<Line<'s
             if any {
                 spans.push(Span::styled(" • ", Style::default().fg(th.muted)));
             }
-            spans.push(Span::styled("GPU ", Style::default().fg(th.muted)));
+            if show_prefixes {
+                spans.push(Span::styled("GPU ", Style::default().fg(th.muted)));
+            }
             spans.push(Span::styled(
                 compact_freq(hz),
                 Style::default().fg(th.cyan).add_modifier(Modifier::BOLD),
@@ -1981,26 +1986,39 @@ fn draw_footer(
         spans.push(Span::raw(" ".repeat(left_pad)));
     }
 
-    // Try full labels first; if they don't all fit, use compact labels so essential keys stay visible.
-    let full_total: usize = left_pad
-        + items
-            .iter()
-            .map(|(k, d, _)| k.len() + 2 + 1 + d.len() + 2)
-            .sum::<usize>();
-    let compact_mode = full_total > max_w;
+    // Try full labels first, then medium (keeps active governor name), then compact.
+    let label_for = |key: &str, desc: &str, level: u8| -> String {
+        match (level, key) {
+            (0, _) => desc.to_string(),
+            (1, "B") => "Stress".to_string(),
+            (1, "S") => "Sort".to_string(),
+            (1, "V") => "V/A".to_string(),
+            (1, _) => desc.to_string(),
+            (_, "M") => "Fan".to_string(),
+            (_, "B") => "Stress".to_string(),
+            (_, "G") => "Gov".to_string(),
+            (_, "S") => "Sort".to_string(),
+            (_, "V") => "V/A".to_string(),
+            _ => desc.to_string(),
+        }
+    };
+    let width_at = |level: u8| -> usize {
+        left_pad
+            + items
+                .iter()
+                .map(|(k, d, _)| k.len() + 2 + 1 + label_for(k, d, level).len() + 2)
+                .sum::<usize>()
+    };
+    let level = if width_at(0) <= max_w {
+        0
+    } else if width_at(1) <= max_w {
+        1
+    } else {
+        2
+    };
 
     for (key, desc, color) in items {
-        let shown = if compact_mode {
-            match key {
-                "B" => "Stress".to_string(),
-                "G" => "Gov".to_string(),
-                "S" => "Sort".to_string(),
-                "V" => "V/A".to_string(),
-                _ => desc,
-            }
-        } else {
-            desc
-        };
+        let shown = label_for(key, &desc, level);
         let need = key.len() + 2 + 1 + shown.len() + 2;
         if used + need > max_w {
             continue;
