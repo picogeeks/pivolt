@@ -197,6 +197,18 @@ pub fn parse_cpu_freq_khz(raw: &str) -> Option<u64> {
     (khz > 0).then_some(khz.saturating_mul(1000))
 }
 
+/// Parses `frequency(46)=910000000` returned by `measure_clock arm|v3d`.
+pub fn parse_clock_hz(raw: &str) -> Option<u64> {
+    let (_, after_eq) = raw.split_once('=')?;
+    let digits: String = after_eq
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let hz = digits.parse::<u64>().ok()?;
+    (hz > 0).then_some(hz)
+}
+
 pub fn parse_available_governors(raw: &str) -> Vec<String> {
     let fields: Vec<&str> = raw.split_whitespace().collect();
     if fields.is_empty() {

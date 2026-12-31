@@ -175,7 +175,7 @@ impl TelemetryBackend for Pi5Backend {
             .and_then(read_cpu_freq_hz)
             .or_else(|| {
                 self.vcio
-                    .measured_clock_hz(MBOX_CLOCK_ARM)
+                    .measured_clock_hz(MBOX_CLOCK_ARM, "arm")
                     .ok()
                     .filter(|&hz| hz > 0)
             });
@@ -197,7 +197,7 @@ impl TelemetryBackend for Pi5Backend {
             .and_then(|s| parse_throttled_response(&s));
         let gpu_freq_hz = self
             .vcio
-            .measured_clock_hz(MBOX_CLOCK_V3D)
+            .measured_clock_hz(MBOX_CLOCK_V3D, "v3d")
             .ok()
             .filter(|&hz| hz > 0);
 

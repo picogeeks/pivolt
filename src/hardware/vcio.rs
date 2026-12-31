@@ -1,9 +1,10 @@
-//! Direct Raspberry Pi VideoCore mailbox communication over `/dev/vcio`.
+//! Direct Raspberry Pi VideoCore mailbox communication over `/dev/vcio` (or `/dev/vcio_gencmd`).
 //!
 //! Replaces all `vcgencmd` subprocess invocations with zero-fork `ioctl` calls
 //! matching `raspberrypi/utils/vcgencmd/vcgencmd.c`.
 
 use crate::model::BackendError;
+use crate::parsers::{parse_clock_hz, parse_temp_vc};
 
 pub const MBOX_REQUEST: u32 = 0x0000_0000;
 pub const MBOX_RESPONSE_SUCCESS: u32 = 0x8000_0000;
@@ -134,10 +135,11 @@ pub fn parse_throttled_response(raw: &str) -> Option<u64> {
     u64::from_str_radix(&rest[..end], 16).ok()
 }
 
-/// Direct `/dev/vcio` mailbox client (Linux only at runtime; stubbed cleanly on non-Linux).
+/// Direct `/dev/vcio` (or `/dev/vcio_gencmd`) mailbox client.
 pub struct VcioClient {
     #[cfg(target_os = "linux")]
     file: std::fs::File,
+    gencmd_only: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -148,27 +150,43 @@ const IOCTL_MBOX_PROPERTY: libc::c_ulong = {
 };
 
 impl VcioClient {
+    /// Opens `/dev/vcio` (using `O_RDONLY` just like `vcgencmd.c`, falling back to `O_RDWR`),
+    /// or `/dev/vcio_gencmd` when `/dev/vcio` is restricted.
     #[cfg(target_os = "linux")]
     pub fn open() -> Result<Self, BackendError> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/vcio")
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    BackendError::PermissionDenied(
-                        "cannot open /dev/vcio (add user to 'video' group or run with sudo)"
-                            .to_string(),
-                    )
-                } else {
-                    BackendError::Io(format!("cannot open /dev/vcio: {e}"))
+        use std::fs::OpenOptions;
+
+        let mut last_perm_err = false;
+        let mut last_err_msg = String::new();
+
+        for (path, gencmd_only) in [("/dev/vcio", false), ("/dev/vcio_gencmd", true)] {
+            match OpenOptions::new().read(true).open(path) {
+                Ok(file) => return Ok(Self { file, gencmd_only }),
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        last_perm_err = true;
+                    }
+                    last_err_msg = format!("cannot open {path}: {e}");
+                    // Retry with read+write in case a custom udev setup requires O_RDWR.
+                    if let Ok(file) = OpenOptions::new().read(true).write(true).open(path) {
+                        return Ok(Self { file, gencmd_only });
+                    }
                 }
-            })?;
-        Ok(Self { file })
+            }
+        }
+
+        if last_perm_err {
+            Err(BackendError::PermissionDenied(
+                "cannot open /dev/vcio (add user to 'video' group or run with sudo)".to_string(),
+            ))
+        } else {
+            Err(BackendError::Io(last_err_msg))
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
     pub fn open() -> Result<Self, BackendError> {
+        let _ = self::MBOX_TAG_GET_TEMPERATURE;
         Err(BackendError::Unsupported(
             "/dev/vcio is only available on Raspberry Pi Linux".to_string(),
         ))
@@ -207,16 +225,34 @@ impl VcioClient {
         buf.decode()
     }
 
-    pub fn measured_clock_hz(&self, clock_id: u32) -> Result<u64, BackendError> {
-        let mut buf = PropertyU32PairBuffer::encode(MBOX_TAG_GET_CLOCK_RATE_MEASURED, clock_id);
-        self.ioctl_words(&mut buf.words)?;
-        Ok(buf.decode()? as u64)
+    pub fn measured_clock_hz(&self, clock_id: u32, gencmd_name: &str) -> Result<u64, BackendError> {
+        if !self.gencmd_only {
+            let mut buf = PropertyU32PairBuffer::encode(MBOX_TAG_GET_CLOCK_RATE_MEASURED, clock_id);
+            if self.ioctl_words(&mut buf.words).is_ok()
+                && let Ok(hz) = buf.decode()
+                && hz > 0
+            {
+                return Ok(hz as u64);
+            }
+        }
+        let raw = self.gencmd(&format!("measure_clock {gencmd_name}"))?;
+        parse_clock_hz(&raw)
+            .ok_or_else(|| BackendError::Io(format!("unexpected clock response: {raw}")))
     }
 
     pub fn soc_temp_c(&self) -> Result<f64, BackendError> {
-        let mut buf = PropertyU32PairBuffer::encode(MBOX_TAG_GET_TEMPERATURE, 0);
-        self.ioctl_words(&mut buf.words)?;
-        Ok(buf.decode()? as f64 / 1000.0)
+        if !self.gencmd_only {
+            let mut buf = PropertyU32PairBuffer::encode(MBOX_TAG_GET_TEMPERATURE, 0);
+            if self.ioctl_words(&mut buf.words).is_ok()
+                && let Ok(milli_c) = buf.decode()
+                && milli_c > 0
+            {
+                return Ok(milli_c as f64 / 1000.0);
+            }
+        }
+        let raw = self.gencmd("measure_temp")?;
+        parse_temp_vc(&raw)
+            .ok_or_else(|| BackendError::Io(format!("unexpected temp response: {raw}")))
     }
 }
 
@@ -234,7 +270,6 @@ mod tests {
         assert_eq!(buf.words[5], 0);
         assert_eq!(buf.words[GENCMD_TOTAL_WORDS - 1], MBOX_TAG_END);
 
-        // Simulate firmware writing response at words[6..] with success status.
         let mut resp = buf;
         resp.words[1] = MBOX_RESPONSE_SUCCESS;
         let reply = b"temp=45.2'C\0";

@@ -73,6 +73,7 @@ pub struct App {
     was_paused: bool,
     pub theme_idx: usize,
     pub toast: Option<(String, ToastKind, Instant)>,
+    pub fan_err: Option<(String, Instant)>,
     pub modal: ActiveModal,
     pub update_rx: Option<Receiver<Option<UpdateInfo>>>,
     pub update_info: Option<UpdateInfo>,
@@ -113,6 +114,7 @@ impl App {
             was_paused: false,
             theme_idx: 0,
             toast: None,
+            fan_err: None,
             modal: ActiveModal::None,
             update_rx: spawn_update_check(no_update_check),
             update_info: None,
@@ -138,6 +140,22 @@ impl App {
         self.toast.as_ref().and_then(|(msg, kind, exp)| {
             if Instant::now() < *exp {
                 Some((msg.as_str(), *kind))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn set_fan_err(&mut self, msg: impl Into<String>) {
+        let s = msg.into();
+        self.fan_err = Some((s.clone(), Instant::now() + Duration::from_secs(4)));
+        self.set_toast(s, ToastKind::Warning);
+    }
+
+    pub fn active_fan_err(&self) -> Option<&str> {
+        self.fan_err.as_ref().and_then(|(msg, exp)| {
+            if Instant::now() < *exp {
+                Some(msg.as_str())
             } else {
                 None
             }
@@ -472,7 +490,7 @@ impl App {
                     return;
                 }
                 if !caps.fan_pwm_read && !caps.fan_pwm_write {
-                    self.set_toast("Fan PWM control unavailable", ToastKind::Warning);
+                    self.set_fan_err("No PWM Fan detected");
                     return;
                 }
                 let (cur_mode, cur_pwm) = self.backend.fan_state();
@@ -483,6 +501,7 @@ impl App {
                 };
                 match self.backend.set_fan(next_mode, cur_pwm) {
                     Ok(()) => {
+                        self.fan_err = None;
                         if let Some(snap) = self.snap.as_mut() {
                             snap.fan_mode = next_mode;
                             if next_mode == FanMode::Manual {
@@ -497,7 +516,7 @@ impl App {
                         } else {
                             e.to_string()
                         };
-                        self.set_toast(msg, ToastKind::Error);
+                        self.set_fan_err(msg);
                     }
                 }
             }
@@ -518,12 +537,13 @@ impl App {
         }
         let (mode, pwm) = self.backend.fan_state();
         if mode != FanMode::Manual {
-            self.set_toast("Switch to MANUAL [M] to adjust PWM", ToastKind::Warning);
+            self.set_fan_err("Switch to MANUAL [M] to adjust PWM");
             return;
         }
         let target = (pwm as i16 + delta).clamp(0, 100) as u8;
         match self.backend.set_fan(FanMode::Manual, target) {
             Ok(()) => {
+                self.fan_err = None;
                 if let Some(snap) = self.snap.as_mut() {
                     snap.fan_mode = FanMode::Manual;
                     snap.fan_pwm_pct = Some(target);
@@ -535,7 +555,7 @@ impl App {
                 } else {
                     e.to_string()
                 };
-                self.set_toast(msg, ToastKind::Error);
+                self.set_fan_err(msg);
             }
         }
     }
@@ -758,6 +778,14 @@ mod tests {
                 assert!(text.contains("RAILS"), "{w}x{h} missing RAILS panel");
                 assert!(text.contains("FAN"), "{w}x{h} missing FAN panel");
                 assert!(text.contains("Quit"), "{w}x{h} missing footer");
+                if w >= 120 {
+                    assert!(
+                        text.contains("______ __ ___"),
+                        "{w}x{h} missing ASCII PiVOLT wordmark"
+                    );
+                    assert!(text.contains("LAST 60s"), "{w}x{h} missing metrics table");
+                    assert!(text.contains("CURVE"), "{w}x{h} missing fan curve");
+                }
             }
         }
     }
@@ -880,5 +908,50 @@ mod tests {
         assert_eq!(app.modal, ActiveModal::QuitConfirm);
         let quit_txt = render_to_string(&app, 100, 30);
         assert!(quit_txt.contains("75% PWM"));
+    }
+
+    #[test]
+    fn wide_and_stacked_visual_parity_checks() {
+        let app = demo_app();
+
+        let wide = render_to_string(&app, 140, 34);
+        for needle in [
+            "______ __ ___",
+            "BOARD",
+            "TEMP",
+            "FREQ",
+            "5V IN",
+            "STATUS",
+            "FAN CONTROL",
+            "MODE",
+            "SPEED",
+            "DUTY",
+            "CURVE",
+            "LIVE DRAW:",
+            "LAST 60s",
+            "Peak Draw",
+            "PMIC POWER RAILS",
+            "VDD_CORE",
+            "[M] Fan Mode",
+        ] {
+            assert!(wide.contains(needle), "140x34 missing {needle:?}:\n{wide}");
+        }
+
+        let stacked = render_to_string(&app, 80, 24);
+        for needle in [
+            "PiVOLT",
+            "BOARD",
+            "HEALTHY",
+            "FAN CONTROL",
+            "CURVE",
+            "LIVE DRAW:",
+            "PMIC POWER RAILS",
+            "[Q] Quit",
+        ] {
+            assert!(
+                stacked.contains(needle),
+                "80x24 missing {needle:?}:\n{stacked}"
+            );
+        }
     }
 }
